@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>viewtfplan</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Terraform Plan Review</p>
+          <h1>Review large plans without reading walls of text.</h1>
+          <p class="lede">
+            Load <code>terraform show -json plan.out</code> output, filter the blast radius,
+            and inspect dependencies before apply.
+          </p>
+        </div>
+        <div class="hero-card">
+          <p>v1 focus</p>
+          <ul>
+            <li>Readable change review</li>
+            <li>Deterministic labels</li>
+            <li>Per-resource impact context</li>
+          </ul>
+        </div>
+      </header>
+
+      <main class="layout">
+        <section class="panel import-panel">
+          <div class="section-head">
+            <h2>Load Plan JSON</h2>
+            <p>Supports saved output from <code>terraform show -json</code>.</p>
+          </div>
+          <div class="privacy-banner">
+            <strong>Privacy</strong>
+            <span>Files are processed locally in this browser session. This app does not upload or persist your Terraform code or plan data.</span>
+          </div>
+          <div class="import-grid">
+            <label class="file-input">
+              <span>Upload plan JSON</span>
+              <input id="file-input" type="file" accept=".json,application/json" />
+            </label>
+            <label class="file-input">
+              <span>Upload provider schema JSON</span>
+              <input id="schema-input" type="file" accept=".json,application/json" />
+            </label>
+            <label class="file-input">
+              <span>Upload Terraform folder</span>
+              <input id="source-input" type="file" accept=".tf,.tfvars,.hcl,text/plain" multiple webkitdirectory directory />
+            </label>
+            <button id="load-sample" class="secondary">Load Sample Data</button>
+          </div>
+          <label class="textarea-wrap">
+            <span>Or paste JSON</span>
+            <textarea
+              id="json-input"
+              rows="10"
+              spellcheck="false"
+              placeholder='Paste the full output from "terraform show -json plan.out"'
+            ></textarea>
+          </label>
+          <div class="actions">
+            <button id="parse-json">Parse JSON</button>
+            <span id="status" class="status">No plan loaded.</span>
+          </div>
+          <p class="mini" id="schema-status">No provider schema loaded. Resource docs and field hints will use built-in fallbacks.</p>
+          <p class="mini" id="source-status">No Terraform folder loaded. "Why it exists" and draft patch suggestions stay advisory-only.</p>
+          <p class="error" id="error-message" hidden></p>
+        </section>
+
+        <section class="panel">
+          <div class="section-head">
+            <h2>Plan Summary</h2>
+            <p id="summary-subtitle">Load a plan to populate review metrics.</p>
+          </div>
+          <div id="summary-cards" class="summary-grid empty-state"></div>
+        </section>
+
+        <section class="panel">
+          <div class="section-head">
+            <h2>Review Controls</h2>
+            <p>Reduce noise by resource, module, provider, action, or derived label.</p>
+          </div>
+          <div class="filters">
+            <label>
+              <span>View</span>
+              <select id="view-select">
+                <option value="table">Table</option>
+                <option value="diagram">Diagram</option>
+              </select>
+            </label>
+            <label>
+              <span>Search</span>
+              <input id="search-input" type="search" placeholder="Search address, type, label" />
+            </label>
+            <label>
+              <span>Action</span>
+              <select id="action-filter"></select>
+            </label>
+            <label>
+              <span>Module</span>
+              <select id="module-filter"></select>
+            </label>
+            <label>
+              <span>Provider</span>
+              <select id="provider-filter"></select>
+            </label>
+            <label>
+              <span>Label</span>
+              <select id="label-filter"></select>
+            </label>
+            <label>
+              <span>Sort</span>
+              <select id="sort-select">
+                <option value="risk">Risk first</option>
+                <option value="address">Address</option>
+                <option value="module">Module</option>
+                <option value="provider">Provider</option>
+                <option value="action">Action</option>
+                <option value="changes">Most field changes</option>
+              </select>
+            </label>
+            <label>
+              <span>Diagram Focus</span>
+              <select id="diagram-focus">
+                <option value="all">All nodes</option>
+                <option value="high-risk">High risk only</option>
+                <option value="replacements">Replacements only</option>
+                <option value="foundational">Foundational only</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel table-panel">
+          <div class="section-head">
+            <h2>Resource Changes</h2>
+            <div class="table-controls">
+              <details class="column-picker">
+                <summary>Visible Columns</summary>
+                <div id="column-toggle-list" class="column-toggle-list"></div>
+              </details>
+              <p id="table-subtitle">No resources loaded.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="resource-table">
+              <colgroup id="resource-colgroup">
+                <col />
+                <col />
+                <col />
+                <col />
+                <col />
+                <col />
+                <col />
+                <col />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th data-column-key="address"><div class="th-content"><span>Address</span><button class="column-resizer" type="button" aria-label="Resize Address column"></button></div></th>
+                  <th data-column-key="action"><div class="th-content"><span>Action</span><button class="column-resizer" type="button" aria-label="Resize Action column"></button></div></th>
+                  <th data-column-key="module"><div class="th-content"><span>Module</span><button class="column-resizer" type="button" aria-label="Resize Module column"></button></div></th>
+                  <th data-column-key="provider"><div class="th-content"><span>Provider</span><button class="column-resizer" type="button" aria-label="Resize Provider column"></button></div></th>
+                  <th data-column-key="changes"><div class="th-content"><span>Changes</span><button class="column-resizer" type="button" aria-label="Resize Changes column"></button></div></th>
+                  <th data-column-key="risk"><div class="th-content"><span>Risk</span><button class="column-resizer" type="button" aria-label="Resize Risk column"></button></div></th>
+                  <th data-column-key="labels"><div class="th-content"><span>Labels</span><button class="column-resizer" type="button" aria-label="Resize Labels column"></button></div></th>
+                  <th data-column-key="deps"><div class="th-content"><span>Deps</span><button class="column-resizer" type="button" aria-label="Resize Dependencies column"></button></div></th>
+                </tr>
+              </thead>
+              <tbody id="resource-rows">
+                <tr>
+                  <td colspan="8" class="table-empty">Load a plan to inspect resource changes.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel diagram-panel" hidden>
+          <div class="section-head">
+            <h2>Dependency Diagram</h2>
+            <p id="diagram-subtitle">Load a plan to visualize dependencies and blast radius.</p>
+          </div>
+          <div class="diagram-layout">
+            <div class="diagram-canvas-wrap">
+              <div id="diagram-canvas" class="diagram-canvas empty-state">Load a plan to generate the diagram.</div>
+            </div>
+            <aside id="diagram-inspector" class="diagram-inspector detail-empty">
+              Select a cluster or resource node to inspect impact paths.
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./src/app.js"></script>
+  </body>
+</html>

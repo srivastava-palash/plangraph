@@ -1,0 +1,839 @@
+import { parseAndNormalizePlan, parseProviderSchema } from "./parser.js";
+import { SAMPLE_PLAN } from "./sample-plan.js";
+import { SAMPLE_PROVIDER_SCHEMA } from "./sample-schema.js";
+import { buildChangeAdvice } from "./change-advisor.js";
+
+const COLUMN_CONFIG = [
+  { key: "address", label: "Address", minWidth: 280, defaultVisible: true },
+  { key: "action", label: "Action", minWidth: 105, defaultVisible: true },
+  { key: "module", label: "Module", minWidth: 170, defaultVisible: false },
+  { key: "provider", label: "Provider", minWidth: 130, defaultVisible: false },
+  { key: "changes", label: "Changes", minWidth: 190, defaultVisible: true },
+  { key: "risk", label: "Risk", minWidth: 150, defaultVisible: true },
+  { key: "labels", label: "Labels", minWidth: 180, defaultVisible: false },
+  { key: "deps", label: "Deps", minWidth: 170, defaultVisible: false },
+];
+
+const state = {
+  plan: null,
+  providerSchema: null,
+  providerSchemaFilename: null,
+  sourceFiles: [],
+  adviceByResourceId: {},
+  view: "table",
+  selectedResourceId: null,
+  selectedDiagramNodeId: null,
+  columnWidths: Object.fromEntries(COLUMN_CONFIG.map((column) => [column.key, column.minWidth])),
+  visibleColumns: Object.fromEntries(COLUMN_CONFIG.map((column) => [column.key, column.defaultVisible])),
+  filters: {
+    search: "",
+    action: "all",
+    module: "all",
+    provider: "all",
+    label: "all",
+    sort: "risk",
+    diagramFocus: "all",
+  },
+};
+
+const elements = {
+  fileInput: document.querySelector("#file-input"),
+  schemaInput: document.querySelector("#schema-input"),
+  sourceInput: document.querySelector("#source-input"),
+  jsonInput: document.querySelector("#json-input"),
+  parseButton: document.querySelector("#parse-json"),
+  loadSample: document.querySelector("#load-sample"),
+  status: document.querySelector("#status"),
+  schemaStatus: document.querySelector("#schema-status"),
+  sourceStatus: document.querySelector("#source-status"),
+  errorMessage: document.querySelector("#error-message"),
+  summaryCards: document.querySelector("#summary-cards"),
+  summarySubtitle: document.querySelector("#summary-subtitle"),
+  tableSubtitle: document.querySelector("#table-subtitle"),
+  diagramSubtitle: document.querySelector("#diagram-subtitle"),
+  table: document.querySelector("#resource-table"),
+  colgroup: document.querySelector("#resource-colgroup"),
+  columnToggleList: document.querySelector("#column-toggle-list"),
+  rows: document.querySelector("#resource-rows"),
+  tablePanel: document.querySelector(".table-panel"),
+  diagramPanel: document.querySelector(".diagram-panel"),
+  diagramCanvas: document.querySelector("#diagram-canvas"),
+  diagramInspector: document.querySelector("#diagram-inspector"),
+  filters: {
+    view: document.querySelector("#view-select"),
+    search: document.querySelector("#search-input"),
+    action: document.querySelector("#action-filter"),
+    module: document.querySelector("#module-filter"),
+    provider: document.querySelector("#provider-filter"),
+    label: document.querySelector("#label-filter"),
+    sort: document.querySelector("#sort-select"),
+    diagramFocus: document.querySelector("#diagram-focus"),
+  },
+};
+
+bindEvents();
+renderColumnPicker();
+bindColumnResizers();
+applyColumnWidths();
+render();
+
+function bindEvents() {
+  elements.fileInput.addEventListener("change", async (event) => {
+    const [file] = event.target.files || [];
+    if (!file) return;
+    const text = await file.text();
+    elements.jsonInput.value = text;
+    loadPlan(text, file.name);
+  });
+
+  elements.schemaInput.addEventListener("change", async (event) => {
+    const [file] = event.target.files || [];
+    if (!file) return;
+    const text = await file.text();
+    loadSchema(text, file.name);
+  });
+
+  elements.sourceInput.addEventListener("change", async (event) => {
+    const files = Array.from(event.target.files || []).filter(isTerraformSourceFile);
+    if (files.length === 0) return;
+    state.sourceFiles = await Promise.all(files.map(async (file) => ({
+      filename: file.webkitRelativePath || file.name,
+      content: await file.text(),
+    })));
+    const rootFolder = inferRootFolder(files);
+    elements.sourceStatus.textContent = `Loaded ${state.sourceFiles.length} Terraform source file${state.sourceFiles.length === 1 ? "" : "s"} from ${rootFolder}.`;
+    if (state.plan) {
+      state.adviceByResourceId = buildChangeAdvice(state.plan, state.sourceFiles);
+      render();
+    }
+  });
+
+  elements.parseButton.addEventListener("click", () => {
+    loadPlan(elements.jsonInput.value, "pasted-plan.json");
+  });
+
+  elements.loadSample.addEventListener("click", () => {
+    const sample = JSON.stringify(SAMPLE_PLAN, null, 2);
+    elements.jsonInput.value = sample;
+    state.providerSchema = SAMPLE_PROVIDER_SCHEMA;
+    state.providerSchemaFilename = "sample-provider-schema.json";
+    state.sourceFiles = [
+      {
+        filename: "network.tf",
+        content: `resource "aws_security_group" "app" {\n  name = "app-sg"\n}\n\nresource "aws_vpc" "main" {\n  cidr_block = "10.0.0.0/16"\n}\n\nresource "aws_db_subnet_group" "db" {\n  name = "db-subnets"\n}`,
+      },
+      {
+        filename: "compute.tf",
+        content: `resource "aws_autoscaling_group" "api" {\n  desired_capacity = 5\n}\n\nresource "aws_launch_template" "api" {\n  name = "api-template-v4"\n}`,
+      },
+      {
+        filename: "data.tf",
+        content: `resource "aws_db_instance" "app" {\n  identifier = "app-db"\n}`,
+      },
+    ];
+    elements.sourceStatus.textContent = `Loaded ${state.sourceFiles.length} Terraform source files from sample data.`;
+    loadPlan(sample, "sample-plan.json");
+  });
+
+  elements.filters.search.addEventListener("input", (event) => {
+    state.filters.search = event.target.value.trim().toLowerCase();
+    render();
+  });
+
+  for (const [key, element] of Object.entries(elements.filters)) {
+    if (key === "search") continue;
+    element.addEventListener("change", (event) => {
+      if (key === "view") {
+        state.view = event.target.value;
+      } else {
+        state.filters[key] = event.target.value;
+      }
+      render();
+    });
+  }
+}
+
+function renderColumnPicker() {
+  elements.columnToggleList.innerHTML = COLUMN_CONFIG.map((column) => `
+    <label class="column-toggle">
+      <input type="checkbox" data-column-toggle="${column.key}" ${state.visibleColumns[column.key] ? "checked" : ""} />
+      <span>${column.label}</span>
+    </label>
+  `).join("");
+
+  elements.columnToggleList.querySelectorAll("input[data-column-toggle]").forEach((input) => {
+    input.addEventListener("change", (event) => {
+      const key = event.target.dataset.columnToggle;
+      const currentlyVisible = visibleColumnKeys();
+      if (currentlyVisible.length === 1 && !event.target.checked) {
+        event.target.checked = true;
+        return;
+      }
+
+      state.visibleColumns[key] = event.target.checked;
+      applyColumnWidths();
+      if (state.view === "table") renderRows();
+    });
+  });
+}
+
+function bindColumnResizers() {
+  const headers = elements.table.querySelectorAll("th[data-column-key]");
+
+  headers.forEach((header) => {
+    const key = header.dataset.columnKey;
+    const handle = header.querySelector(".column-resizer");
+    if (!handle || !key) return;
+
+    handle.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      const startX = event.clientX;
+      const startWidth = state.columnWidths[key];
+
+      document.body.classList.add("is-resizing");
+      handle.setPointerCapture(event.pointerId);
+
+      const onMove = (moveEvent) => {
+        const delta = moveEvent.clientX - startX;
+        const nextWidth = Math.max(columnByKey(key).minWidth, startWidth + delta);
+        state.columnWidths[key] = nextWidth;
+        applyColumnWidths();
+      };
+
+      const stopResize = () => {
+        document.body.classList.remove("is-resizing");
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", stopResize);
+        handle.removeEventListener("pointercancel", stopResize);
+      };
+
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", stopResize);
+      handle.addEventListener("pointercancel", stopResize);
+    });
+  });
+}
+
+function applyColumnWidths() {
+  const columns = Array.from(elements.colgroup.querySelectorAll("col"));
+  const visibleKeys = visibleColumnKeys();
+  const hiddenKeys = COLUMN_CONFIG.map((column) => column.key).filter((key) => !visibleKeys.includes(key));
+  const wrapWidth = elements.table.parentElement.clientWidth || elements.table.clientWidth || 1;
+  const minTotal = visibleKeys.reduce((total, key) => total + state.columnWidths[key], 0);
+  const extraWidth = Math.max(0, wrapWidth - minTotal);
+  const widthBoost = visibleKeys.length > 0 ? extraWidth / visibleKeys.length : 0;
+
+  columns.forEach((column, index) => {
+    const key = COLUMN_CONFIG[index].key;
+    if (visibleKeys.includes(key)) {
+      column.classList.remove("is-hidden");
+      column.style.width = `${Math.max(columnByKey(key).minWidth, state.columnWidths[key] + widthBoost)}px`;
+    } else {
+      column.classList.add("is-hidden");
+      column.style.width = "0px";
+    }
+  });
+
+  const headerCells = Array.from(elements.table.querySelectorAll("thead th[data-column-key]"));
+  headerCells.forEach((header) => {
+    header.classList.toggle("is-hidden", hiddenKeys.includes(header.dataset.columnKey));
+  });
+}
+
+function loadPlan(jsonText, filename) {
+  if (!jsonText.trim()) {
+    setError("Paste or upload plan JSON before parsing.");
+    return;
+  }
+
+  try {
+    const plan = parseAndNormalizePlan(jsonText, {
+      filename,
+      providerSchema: state.providerSchema,
+      schemaFilename: state.providerSchemaFilename,
+    });
+    clearError();
+    state.plan = plan;
+    state.selectedResourceId = plan.resources[0]?.id || null;
+    state.selectedDiagramNodeId = plan.graph.nodes[0]?.id || null;
+    state.adviceByResourceId = buildChangeAdvice(plan, state.sourceFiles);
+    elements.status.textContent = `Loaded ${plan.summary.totalResources} resource changes from ${filename}.`;
+    render();
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
+function loadSchema(jsonText, filename) {
+  if (!jsonText.trim()) {
+    setError("Upload provider schema JSON before parsing.");
+    return;
+  }
+
+  try {
+    state.providerSchema = parseProviderSchema(jsonText);
+    state.providerSchemaFilename = filename;
+    clearError();
+    elements.schemaStatus.textContent = `Loaded provider schema from ${filename}.`;
+    if (elements.jsonInput.value.trim()) {
+      loadPlan(elements.jsonInput.value, state.plan?.metadata.filename || "pasted-plan.json");
+    } else {
+      render();
+    }
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
+function render() {
+  renderSummary();
+  renderFilters();
+  renderView();
+}
+
+function renderSummary() {
+  if (!state.plan) {
+    elements.summarySubtitle.textContent = "Load a plan to populate review metrics.";
+    elements.summaryCards.className = "summary-grid empty-state";
+    elements.summaryCards.textContent = "Summary metrics appear here after import.";
+    return;
+  }
+
+  const { summary, metadata } = state.plan;
+  elements.summarySubtitle.textContent = [
+    metadata.filename || "Loaded plan",
+    metadata.terraformVersion ? `Terraform ${metadata.terraformVersion}` : null,
+    metadata.workspace ? `Workspace ${metadata.workspace}` : null,
+    metadata.schemaFilename ? `Schema ${metadata.schemaFilename}` : null,
+  ]
+    .filter(Boolean)
+    .join(" • ");
+
+  const cards = [
+    ["Resources", summary.totalResources],
+    ["Creates", summary.actionCounts.create],
+    ["Updates", summary.actionCounts.update],
+    ["Deletes", summary.actionCounts.delete],
+    ["Replacements", summary.replacements],
+    ["High Risk", summary.highRisk],
+    ["Cost Signals", summary.estimatedCostChanges],
+    ["Policy Issues", summary.policyIssues],
+    ["Drift Likely", summary.driftLikely],
+    ["Foundational", summary.foundationalResources],
+    ["Modules", summary.modulesAffected],
+  ];
+
+  elements.summaryCards.className = "summary-grid";
+  elements.summaryCards.innerHTML = cards
+    .map(
+      ([label, value]) => `
+        <article class="summary-card">
+          <strong>${value}</strong>
+          <span>${label}</span>
+        </article>
+      `
+    )
+    .join("");
+}
+
+function renderFilters() {
+  const resources = state.plan?.resources || [];
+  setSelectOptions(elements.filters.action, ["all", "create", "update", "delete", "replace"], state.filters.action);
+  setSelectOptions(elements.filters.module, ["all", ...unique(resources.map((resource) => resource.module))], state.filters.module);
+  setSelectOptions(elements.filters.provider, ["all", ...unique(resources.map((resource) => resource.provider))], state.filters.provider);
+  setSelectOptions(elements.filters.label, ["all", ...unique(resources.flatMap((resource) => resource.labels))], state.filters.label);
+  elements.filters.view.value = state.view;
+  elements.filters.diagramFocus.value = state.filters.diagramFocus;
+}
+
+function renderView() {
+  const isDiagram = state.view === "diagram";
+  elements.tablePanel.hidden = isDiagram;
+  elements.diagramPanel.hidden = !isDiagram;
+
+  if (isDiagram) {
+    renderDiagram();
+  } else {
+    renderRows();
+  }
+}
+
+function renderRows() {
+  const resources = getVisibleResources();
+  const visibleKeys = visibleColumnKeys();
+
+  if (!state.plan) {
+    elements.tableSubtitle.textContent = "No resources loaded.";
+    elements.rows.innerHTML = `<tr><td colspan="${visibleKeys.length}" class="table-empty">Load a plan to inspect resource changes.</td></tr>`;
+    return;
+  }
+
+  elements.tableSubtitle.textContent = `${resources.length} of ${state.plan.resources.length} resources shown.`;
+
+  if (resources.length === 0) {
+    elements.rows.innerHTML = `<tr><td colspan="${visibleKeys.length}" class="table-empty">No resources match the current filters.</td></tr>`;
+    return;
+  }
+
+  elements.rows.innerHTML = resources
+    .map((resource) => {
+      const summaryRow = `
+        <tr data-resource-id="${resource.id}" class="${resource.id === state.selectedResourceId ? "selected" : ""} risk-${resource.risk.level}">
+          <td class="address-cell ${cellHidden("address")}">
+            <code>${escapeHtml(resource.address)}</code>
+            <span class="mini">${escapeHtml(resource.resourceType)}</span>
+          </td>
+          <td class="${cellHidden("action")}">${renderBadge(resource.action, resource.action)}</td>
+          <td class="${cellHidden("module")}">${escapeHtml(resource.module)}</td>
+          <td class="${cellHidden("provider")}">${escapeHtml(resource.provider)}</td>
+          <td class="${cellHidden("changes")}">
+            <div>${resource.changedFieldCount} field${resource.changedFieldCount === 1 ? "" : "s"}</div>
+            <span class="mini">${escapeHtml(resource.changedFields.slice(0, 2).join(", ") || "Structural change")}</span>
+          </td>
+          <td class="${cellHidden("risk")}">
+            ${renderBadge(resource.risk.level, `${resource.risk.level} risk`)}
+            <div class="mini">Score ${resource.risk.score} • Blast radius ${resource.risk.blastRadius}</div>
+            <div class="mini">${escapeHtml(resource.changeDriver.classification)} • cost ${escapeHtml(resource.costInsights.estimatedChange)}</div>
+          </td>
+          <td class="${cellHidden("labels")}"><div class="badge-row">${resource.labels.map((label) => renderBadge("neutral", label)).join("") || renderBadge("neutral", "none")}</div></td>
+          <td class="${cellHidden("deps")}">
+            <div>${resource.dependencies.upstream.length} upstream / ${resource.dependencies.downstream.length} downstream</div>
+            <span class="mini">${resource.dependencies.incomplete ? "Incomplete dependency data" : "Derived from plan metadata"}</span>
+          </td>
+        </tr>
+      `;
+
+      if (resource.id !== state.selectedResourceId) {
+        return summaryRow;
+      }
+
+      return `${summaryRow}
+        <tr class="inline-detail-row">
+          <td colspan="${visibleKeys.length}" class="inline-detail-cell">
+            ${renderInlineDetail(resource)}
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  elements.rows.querySelectorAll("tr[data-resource-id]").forEach((row) => {
+    row.addEventListener("click", () => {
+      state.selectedResourceId = state.selectedResourceId === row.dataset.resourceId ? null : row.dataset.resourceId;
+      renderRows();
+    });
+  });
+}
+
+function renderDiagram() {
+  if (!state.plan) {
+    elements.diagramSubtitle.textContent = "Load a plan to visualize dependencies and blast radius.";
+    elements.diagramCanvas.className = "diagram-canvas empty-state";
+    elements.diagramCanvas.textContent = "Load a plan to generate the diagram.";
+    elements.diagramInspector.className = "diagram-inspector detail-empty";
+    elements.diagramInspector.textContent = "Select a cluster or resource node to inspect impact paths.";
+    return;
+  }
+
+  const filteredResources = getVisibleResources();
+  const filteredResourceIds = new Set(filteredResources.map((resource) => resource.id));
+  const diagramData = buildVisibleDiagram(state.plan.graph, filteredResourceIds, state.filters.diagramFocus);
+
+  elements.diagramSubtitle.textContent = `${diagramData.nodes.length} nodes across ${diagramData.clusters.length} clusters. Explicit dependencies only.`;
+  elements.diagramCanvas.className = "diagram-canvas";
+
+  if (diagramData.nodes.length === 0) {
+    elements.diagramCanvas.innerHTML = "No nodes match the current filters.";
+    elements.diagramInspector.className = "diagram-inspector detail-empty";
+    elements.diagramInspector.textContent = "Relax the filters to inspect graph details.";
+    return;
+  }
+
+  const selectedNode = diagramData.nodes.find((node) => node.id === state.selectedDiagramNodeId) || diagramData.nodes[0];
+  state.selectedDiagramNodeId = selectedNode.id;
+  const impactSet = collectImpactNodeIds(diagramData.edges, selectedNode.id);
+
+  elements.diagramCanvas.innerHTML = `
+    <div class="callout-list">
+      ${renderDiagramCallouts(diagramData)}
+    </div>
+    <div class="diagram-grid">
+      ${diagramData.clusters.map((cluster) => renderCluster(cluster, diagramData.nodes, impactSet, selectedNode.id)).join("")}
+    </div>
+  `;
+
+  elements.diagramCanvas.querySelectorAll("[data-diagram-node-id]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.selectedDiagramNodeId = button.dataset.diagramNodeId;
+      renderDiagram();
+    });
+  });
+
+  renderDiagramInspector(selectedNode, diagramData.edges);
+}
+
+function renderDiagramCallouts(diagramData) {
+  const highRisk = diagramData.nodes.filter((node) => node.risk === "high").length;
+  const foundational = diagramData.nodes.filter((node) => node.downstreamCount > 0).length;
+  const replacements = diagramData.nodes.filter((node) => node.replacement).length;
+  const topCluster = diagramData.clusters.slice().sort((left, right) => right.size - left.size)[0];
+
+  const cards = [
+    ["High Risk Nodes", highRisk, "Use the high-risk focus to isolate likely blast-radius hotspots."],
+    ["Foundational Nodes", foundational, "These resources have dependents and can ripple through the plan."],
+    ["Replacements", replacements, "Replacement nodes are emphasized because they often carry delete/create risk."],
+    ["Largest Cluster", topCluster ? topCluster.label : "n/a", "Clusters group resources by module and type to keep the graph readable."],
+  ];
+
+  return cards.map(([title, value, body]) => `
+    <article class="callout-card">
+      <strong>${escapeHtml(String(value))}</strong>
+      <div>${escapeHtml(title)}</div>
+      <p class="mini">${escapeHtml(body)}</p>
+    </article>
+  `).join("");
+}
+
+function renderCluster(cluster, nodes, impactSet, selectedNodeId) {
+  const clusterNodes = nodes.filter((node) => cluster.nodeIds.includes(node.id));
+  const clusterHighlighted = clusterNodes.some((node) => impactSet.has(node.id));
+
+  return `
+    <section class="diagram-cluster ${clusterHighlighted ? "is-highlighted" : ""}">
+      <div class="diagram-cluster-head">
+        <div class="diagram-cluster-title">
+          <strong>${escapeHtml(cluster.label)}</strong>
+          <span class="provider-badge ${escapeHtml(cluster.provider)}">${escapeHtml(cluster.provider)}</span>
+          <span class="diagram-cluster-meta">${cluster.size} resource${cluster.size === 1 ? "" : "s"} • ${cluster.highRiskCount} high risk • ${cluster.replacementCount} replacements</span>
+        </div>
+      </div>
+      <div class="diagram-node-list">
+        ${clusterNodes.map((node) => `
+          <button type="button" class="diagram-node ${impactSet.has(node.id) ? "is-highlighted" : ""}" data-diagram-node-id="${escapeHtml(node.id)}">
+            <div class="diagram-node-top">
+              <div class="diagram-node-address">
+                <code>${escapeHtml(node.fullLabel)}</code>
+                <span class="mini">${escapeHtml(node.resourceType)}</span>
+              </div>
+              <div class="badge-row">
+                ${renderBadge(node.action, node.action)}
+                ${renderBadge(node.risk, `${node.risk} risk`)}
+                ${node.id === selectedNodeId ? renderBadge("neutral", "selected") : ""}
+              </div>
+            </div>
+            <div class="diagram-node-paths">
+              <span class="diagram-path">↑ ${node.upstreamCount} upstream</span>
+              <span class="diagram-path">↓ ${node.downstreamCount} downstream</span>
+              ${node.incomplete ? `<span class="diagram-path">missing context</span>` : ""}
+            </div>
+          </button>
+        `).join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderDiagramInspector(selectedNode, edges) {
+  const resource = state.plan.resources.find((item) => item.id === selectedNode.resourceId);
+  const impacted = edges.filter((edge) => edge.source === selectedNode.id || edge.target === selectedNode.id);
+  const connectedIds = new Set(impacted.flatMap((edge) => [edge.source, edge.target]));
+  connectedIds.delete(selectedNode.id);
+  const connectedResources = state.plan.resources.filter((item) => connectedIds.has(item.id));
+
+  elements.diagramInspector.className = "diagram-inspector";
+  elements.diagramInspector.innerHTML = `
+    <div class="detail-card">
+      <h4>Selected Node</h4>
+      <p><code>${escapeHtml(selectedNode.fullLabel)}</code></p>
+      <div class="badge-row">
+        ${renderBadge(selectedNode.action, selectedNode.action)}
+        ${renderBadge(selectedNode.risk, `${selectedNode.risk} risk`)}
+        ${renderBadge("neutral", selectedNode.provider)}
+      </div>
+      <p class="mini">Impact slice: ${selectedNode.upstreamCount} upstream, ${selectedNode.downstreamCount} downstream.</p>
+    </div>
+    ${resource ? renderInlineDetail(resource) : ""}
+    <section class="detail-card">
+      <h4>Impact Paths</h4>
+      <ul class="field-list">
+        ${impacted.map((edge) => `<li><code>${escapeHtml(edge.source)}</code> → <code>${escapeHtml(edge.target)}</code> <span class="mini">${escapeHtml(edge.type)}</span></li>`).join("") || "<li>No explicit dependency edges in current filter scope.</li>"}
+      </ul>
+    </section>
+    <section class="detail-card">
+      <h4>Connected Resources</h4>
+      <ul class="field-list">
+        ${connectedResources.map((item) => `<li><code>${escapeHtml(item.address)}</code> <span class="mini">${escapeHtml(item.action)} • ${escapeHtml(item.risk.level)} risk</span></li>`).join("") || "<li>No connected resources in the current scope.</li>"}
+      </ul>
+    </section>
+  `;
+}
+
+function renderInlineDetail(resource) {
+  const before = JSON.stringify(resource.beforeExcerpt, null, 2);
+  const after = JSON.stringify(resource.afterExcerpt, null, 2);
+  const raw = JSON.stringify(resource.raw, null, 2);
+  const advice = state.adviceByResourceId[resource.id];
+
+  return `
+    <div class="inline-detail-shell">
+      <div class="detail-grid">
+      <div class="detail-stack">
+        <section class="detail-card">
+          <h4>Overview</h4>
+          <dl class="kv">
+            <dt>Address</dt>
+            <dd><code>${escapeHtml(resource.address)}</code></dd>
+            <dt>Action</dt>
+            <dd>${renderBadge(resource.action, resource.action)} ${resource.replacement ? renderBadge("warn", "replacement risk") : ""}</dd>
+            <dt>Module</dt>
+            <dd>${escapeHtml(resource.module)}</dd>
+            <dt>Provider</dt>
+            <dd>${escapeHtml(resource.provider)}</dd>
+            <dt>Labels</dt>
+            <dd><div class="badge-row">${resource.labels.map((label) => renderBadge("neutral", label)).join("") || renderBadge("neutral", "none")}</div></dd>
+            <dt>Risk</dt>
+            <dd>${renderBadge(resource.risk.level, `${resource.risk.level} risk`)} <span class="mini">score ${resource.risk.score}, blast radius ${resource.risk.blastRadius}</span></dd>
+          </dl>
+        </section>
+
+        <section class="detail-card">
+          <h4>Risk Analysis</h4>
+          <ul class="field-list">
+            ${resource.risk.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("") || "<li>No elevated risk signals detected.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Cost and Capacity</h4>
+          <ul class="field-list">
+            <li>Estimated cost impact: <strong>${escapeHtml(resource.costInsights.estimatedChange)}</strong></li>
+            ${resource.costInsights.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("") || "<li>No obvious cost signals detected.</li>"}
+            ${resource.capacityInsights.changes.map((change) => `<li><code>${escapeHtml(change.field)}</code> ${escapeHtml(change.direction)} ${escapeHtml(String(change.beforeValue))} → ${escapeHtml(String(change.afterValue))}</li>`).join("")}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Policy Checks</h4>
+          <ul class="field-list">
+            ${resource.policyChecks.map((check) => `<li>${renderBadge(check.severity === "info" ? "neutral" : check.severity === "high" ? "high" : "warn", check.severity)} ${escapeHtml(check.message)}</li>`).join("")}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Change Driver</h4>
+          <ul class="field-list">
+            <li>${renderBadge("neutral", resource.changeDriver.classification)}</li>
+            <li>${escapeHtml(resource.changeDriver.reason)}</li>
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Changed Fields</h4>
+          <ul class="field-list">
+            ${resource.fieldMetadata.map((field) => `<li><code>${escapeHtml(field.field)}</code> ${field.forcesReplacement ? renderBadge("warn", "forces replacement") : ""} ${field.sensitive ? renderBadge("warn", "sensitive") : ""} ${field.computed ? renderBadge("neutral", "computed") : ""}<div class="mini">${escapeHtml(field.description)}</div></li>`).join("") || "<li>No field diff available.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Dependency Context</h4>
+          <p class="mini">${resource.dependencies.incomplete ? "Some dependencies are referenced in the plan but missing from resource_changes." : "Dependency links are derived from addresses present in the plan."}</p>
+          <div class="detail-grid">
+            <div>
+              <h4>Upstream</h4>
+              <ul class="dep-list">
+                ${resource.dependencies.upstream.map((value) => `<li><code>${escapeHtml(value)}</code></li>`).join("") || "<li>None</li>"}
+              </ul>
+            </div>
+            <div>
+              <h4>Downstream</h4>
+              <ul class="dep-list">
+                ${resource.dependencies.downstream.map((value) => `<li><code>${escapeHtml(value)}</code></li>`).join("") || "<li>None</li>"}
+              </ul>
+            </div>
+          </div>
+          ${resource.dependencies.missing.length ? `<p class="mini">Missing references: ${resource.dependencies.missing.map((value) => `<code>${escapeHtml(value)}</code>`).join(", ")}</p>` : ""}
+        </section>
+
+        <section class="detail-card">
+          <h4>Why It Exists</h4>
+          <ul class="field-list">
+            ${advice?.whyItExists?.map((item) => `<li>${escapeHtml(item)}</li>`).join("") || "<li>No explanation available.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Collateral Preview</h4>
+          <ul class="field-list">
+            ${advice?.collateral?.map((item) => `<li><code>${escapeHtml(item.address)}</code> <span class="mini">${escapeHtml(item.reason)} • ${escapeHtml(item.severity)} risk</span></li>`).join("") || "<li>No direct collateral detected from explicit dependencies.</li>"}
+          </ul>
+        </section>
+      </div>
+
+      <div class="detail-stack">
+        <section class="detail-card">
+          <h4>Documentation</h4>
+          <div class="link-list">
+            ${resource.docs.resourceDocsUrl ? `<a class="doc-link" href="${escapeHtml(resource.docs.resourceDocsUrl)}" target="_blank" rel="noreferrer">Resource Docs</a>` : ""}
+            ${resource.docs.providerDocsUrl ? `<a class="doc-link" href="${escapeHtml(resource.docs.providerDocsUrl)}" target="_blank" rel="noreferrer">Provider Docs</a>` : ""}
+            ${!resource.docs.resourceDocsUrl && !resource.docs.providerDocsUrl ? `<span class="mini">No built-in docs link for this provider.</span>` : ""}
+          </div>
+        </section>
+
+        <section class="detail-card">
+          <h4>Before Excerpt</h4>
+          <pre class="json-block">${escapeHtml(before)}</pre>
+        </section>
+        <section class="detail-card">
+          <h4>After Excerpt</h4>
+          <pre class="json-block">${escapeHtml(after)}</pre>
+        </section>
+        <section class="detail-card">
+          <h4>Raw Resource Change</h4>
+          <pre class="json-block">${escapeHtml(raw)}</pre>
+        </section>
+
+        <section class="detail-card">
+          <h4>Removal Suggestions</h4>
+          <ul class="field-list">
+            ${advice?.suggestions?.map((item) => `<li>${escapeHtml(item)}</li>`).join("") || "<li>Load Terraform source files to get source-backed removal guidance.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Draft Patch</h4>
+          ${advice?.draftPatch ? `<p class="mini">Suggested file: <code>${escapeHtml(advice.draftPatch.filename)}</code></p><pre class="json-block draft-patch">${escapeHtml(advice.draftPatch.patch)}</pre>` : `<p class="mini">No draft patch yet. Upload Terraform source files to enable source-backed patch suggestions.</p>`}
+        </section>
+      </div>
+    </div>
+    </div>
+  `;
+}
+
+function buildVisibleDiagram(graph, filteredResourceIds, focus) {
+  let nodes = graph.nodes.filter((node) => filteredResourceIds.has(node.resourceId));
+
+  if (focus === "high-risk") {
+    nodes = nodes.filter((node) => node.risk === "high");
+  } else if (focus === "replacements") {
+    nodes = nodes.filter((node) => node.replacement);
+  } else if (focus === "foundational") {
+    nodes = nodes.filter((node) => node.downstreamCount > 0);
+  }
+
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  const clusters = graph.clusters
+    .map((cluster) => ({
+      ...cluster,
+      nodeIds: cluster.nodeIds.filter((nodeId) => nodeIds.has(nodeId)),
+    }))
+    .filter((cluster) => cluster.nodeIds.length > 0)
+    .sort((left, right) => right.size - left.size || left.label.localeCompare(right.label));
+  const edges = graph.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target));
+  return { nodes, edges, clusters };
+}
+
+function collectImpactNodeIds(edges, selectedNodeId) {
+  const impact = new Set([selectedNodeId]);
+  for (const edge of edges) {
+    if (edge.source === selectedNodeId || edge.target === selectedNodeId) {
+      impact.add(edge.source);
+      impact.add(edge.target);
+    }
+  }
+  return impact;
+}
+
+function getVisibleResources() {
+  const resources = state.plan?.resources || [];
+  const filtered = resources.filter((resource) => {
+    if (state.filters.action !== "all" && resource.action !== state.filters.action) return false;
+    if (state.filters.module !== "all" && resource.module !== state.filters.module) return false;
+    if (state.filters.provider !== "all" && resource.provider !== state.filters.provider) return false;
+    if (state.filters.label !== "all" && !resource.labels.includes(state.filters.label)) return false;
+    if (state.filters.search) {
+      const haystack = [
+        resource.address,
+        resource.module,
+        resource.provider,
+        resource.resourceType,
+        ...resource.labels,
+        ...resource.changedFields,
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(state.filters.search)) return false;
+    }
+    return true;
+  });
+
+  return filtered.sort((left, right) => compareResources(left, right, state.filters.sort));
+}
+
+function compareResources(left, right, sortMode) {
+  if (sortMode === "address") return left.address.localeCompare(right.address);
+  if (sortMode === "module") return left.module.localeCompare(right.module);
+  if (sortMode === "provider") return left.provider.localeCompare(right.provider);
+  if (sortMode === "action") return left.action.localeCompare(right.action);
+  if (sortMode === "changes") return right.changedFieldCount - left.changedFieldCount;
+  return right.risk.score - left.risk.score || left.address.localeCompare(right.address);
+}
+
+function visibleColumnKeys() {
+  return COLUMN_CONFIG.filter((column) => state.visibleColumns[column.key]).map((column) => column.key);
+}
+
+function columnByKey(key) {
+  return COLUMN_CONFIG.find((column) => column.key === key);
+}
+
+function cellHidden(key) {
+  return state.visibleColumns[key] ? "" : "is-hidden";
+}
+
+function setSelectOptions(select, values, currentValue) {
+  const uniqueValues = unique(values);
+  select.innerHTML = uniqueValues
+    .map((value) => `<option value="${escapeHtml(value)}">${value === "all" ? "All" : escapeHtml(value)}</option>`)
+    .join("");
+  select.value = uniqueValues.includes(currentValue) ? currentValue : "all";
+}
+
+function unique(values) {
+  return Array.from(new Set(values.filter(Boolean))).sort((left, right) => left.localeCompare(right));
+}
+
+function isTerraformSourceFile(file) {
+  return /\.(tf|tfvars|hcl)$/i.test(file.name);
+}
+
+function inferRootFolder(files) {
+  const firstPath = files[0]?.webkitRelativePath;
+  if (!firstPath || !firstPath.includes("/")) return "selected folder";
+  return firstPath.split("/")[0];
+}
+
+function renderBadge(kind, label) {
+  return `<span class="badge ${kind}">${escapeHtml(label)}</span>`;
+}
+
+function setError(message) {
+  elements.errorMessage.hidden = false;
+  elements.errorMessage.textContent = message;
+  elements.status.textContent = "Unable to load plan.";
+}
+
+function clearError() {
+  elements.errorMessage.hidden = true;
+  elements.errorMessage.textContent = "";
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
