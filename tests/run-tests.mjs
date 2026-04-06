@@ -323,6 +323,72 @@ const tests = [
     },
   },
   {
+    name: "classifies high-risk changes as blocked for approval workflows",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "aws_security_group.app",
+            type: "aws_security_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { tags: { owner: "platform", env: "prod" }, ingress: [{ cidr_blocks: ["10.0.0.0/8"] }] },
+              after: { tags: { owner: "platform", env: "prod" }, ingress: [{ cidr_blocks: ["0.0.0.0/0"] }] },
+            },
+          },
+        ],
+      });
+
+      assert.equal(plan.resources[0].reviewDecision.decision, "blocked");
+      assert.equal(plan.summary.decisionCounts.blocked, 1);
+    },
+  },
+  {
+    name: "classifies low-risk changes as auto-apply candidates",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "aws_s3_bucket_logging.logs",
+            type: "aws_s3_bucket_logging",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { tags: { owner: "platform", env: "dev" }, target_prefix: "old/" },
+              after: { tags: { owner: "platform", env: "dev" }, target_prefix: "new/" },
+            },
+          },
+        ],
+      });
+
+      assert.equal(plan.resources[0].reviewDecision.decision, "auto-apply");
+      assert.equal(plan.summary.decisionCounts["auto-apply"], 1);
+    },
+  },
+  {
+    name: "classifies medium-risk capacity changes as manual review",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "aws_autoscaling_group.api",
+            type: "aws_autoscaling_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { tags: { owner: "platform", env: "prod" }, desired_capacity: 2 },
+              after: { tags: { owner: "platform", env: "prod" }, desired_capacity: 4 },
+            },
+          },
+        ],
+      });
+
+      assert.equal(plan.resources[0].reviewDecision.decision, "manual-review");
+      assert.equal(plan.summary.decisionCounts["manual-review"], 1);
+    },
+  },
+  {
     name: "throws clear errors for invalid and unsupported json input",
     run() {
       assert.throws(

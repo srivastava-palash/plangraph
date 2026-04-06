@@ -11,7 +11,7 @@ const COLUMN_CONFIG = [
   { key: "changes", label: "Changes", minWidth: 190, defaultVisible: true },
   { key: "risk", label: "Risk", minWidth: 150, defaultVisible: true },
   { key: "labels", label: "Labels", minWidth: 180, defaultVisible: false },
-  { key: "deps", label: "Deps", minWidth: 170, defaultVisible: false },
+  { key: "deps", label: "Deps", minWidth: 170, defaultVisible: true },
 ];
 
 const state = {
@@ -20,6 +20,7 @@ const state = {
   providerSchemaFilename: null,
   sourceFiles: [],
   adviceByResourceId: {},
+  theme: readStoredTheme(),
   view: "table",
   selectedResourceId: null,
   selectedDiagramNodeId: null,
@@ -31,6 +32,7 @@ const state = {
     module: "all",
     provider: "all",
     label: "all",
+    decision: "all",
     sort: "risk",
     diagramFocus: "all",
   },
@@ -43,10 +45,12 @@ const elements = {
   jsonInput: document.querySelector("#json-input"),
   parseButton: document.querySelector("#parse-json"),
   loadSample: document.querySelector("#load-sample"),
+  themeToggle: document.querySelector("#theme-toggle"),
   status: document.querySelector("#status"),
   schemaStatus: document.querySelector("#schema-status"),
   sourceStatus: document.querySelector("#source-status"),
   errorMessage: document.querySelector("#error-message"),
+  exportStatus: document.querySelector("#export-status"),
   summaryCards: document.querySelector("#summary-cards"),
   summarySubtitle: document.querySelector("#summary-subtitle"),
   tableSubtitle: document.querySelector("#table-subtitle"),
@@ -66,12 +70,16 @@ const elements = {
     module: document.querySelector("#module-filter"),
     provider: document.querySelector("#provider-filter"),
     label: document.querySelector("#label-filter"),
+    decision: document.querySelector("#decision-filter"),
     sort: document.querySelector("#sort-select"),
     diagramFocus: document.querySelector("#diagram-focus"),
   },
+  exportMarkdown: document.querySelector("#export-markdown"),
+  exportJson: document.querySelector("#export-json"),
 };
 
 bindEvents();
+applyTheme();
 renderColumnPicker();
 bindColumnResizers();
 applyColumnWidths();
@@ -110,6 +118,32 @@ function bindEvents() {
 
   elements.parseButton.addEventListener("click", () => {
     loadPlan(elements.jsonInput.value, "pasted-plan.json");
+  });
+
+  elements.themeToggle.addEventListener("click", () => {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    storeTheme(state.theme);
+    applyTheme();
+  });
+
+  elements.exportMarkdown.addEventListener("click", () => {
+    if (!state.plan) {
+      setError("Load a plan before exporting review artifacts.");
+      return;
+    }
+    downloadFile(`${baseExportFilename()}.md`, buildMarkdownExport(state.plan));
+    clearError();
+    elements.exportStatus.textContent = "Exported Markdown summary for the current plan.";
+  });
+
+  elements.exportJson.addEventListener("click", () => {
+    if (!state.plan) {
+      setError("Load a plan before exporting review artifacts.");
+      return;
+    }
+    downloadFile(`${baseExportFilename()}.json`, JSON.stringify(buildJsonExport(state.plan), null, 2));
+    clearError();
+    elements.exportStatus.textContent = "Exported machine-readable review JSON for the current plan.";
   });
 
   elements.loadSample.addEventListener("click", () => {
@@ -256,10 +290,11 @@ function loadPlan(jsonText, filename) {
     });
     clearError();
     state.plan = plan;
-    state.selectedResourceId = plan.resources[0]?.id || null;
+    state.selectedResourceId = null;
     state.selectedDiagramNodeId = plan.graph.nodes[0]?.id || null;
     state.adviceByResourceId = buildChangeAdvice(plan, state.sourceFiles);
     elements.status.textContent = `Loaded ${plan.summary.totalResources} resource changes from ${filename}.`;
+    elements.exportStatus.textContent = "Review export is ready for this plan.";
     render();
   } catch (error) {
     setError(error.message);
@@ -313,6 +348,9 @@ function renderSummary() {
 
   const cards = [
     ["Resources", summary.totalResources],
+    ["Blocked", summary.decisionCounts.blocked],
+    ["Manual Review", summary.decisionCounts["manual-review"]],
+    ["Auto Apply", summary.decisionCounts["auto-apply"]],
     ["Creates", summary.actionCounts.create],
     ["Updates", summary.actionCounts.update],
     ["Deletes", summary.actionCounts.delete],
@@ -344,6 +382,7 @@ function renderFilters() {
   setSelectOptions(elements.filters.module, ["all", ...unique(resources.map((resource) => resource.module))], state.filters.module);
   setSelectOptions(elements.filters.provider, ["all", ...unique(resources.map((resource) => resource.provider))], state.filters.provider);
   setSelectOptions(elements.filters.label, ["all", ...unique(resources.flatMap((resource) => resource.labels))], state.filters.label);
+  setSelectOptions(elements.filters.decision, ["all", "blocked", "manual-review", "auto-apply"], state.filters.decision);
   elements.filters.view.value = state.view;
   elements.filters.diagramFocus.value = state.filters.diagramFocus;
 }
@@ -394,6 +433,7 @@ function renderRows() {
           </td>
           <td class="${cellHidden("risk")}">
             ${renderBadge(resource.risk.level, `${resource.risk.level} risk`)}
+            ${renderDecisionBadge(resource.reviewDecision.decision)}
             <div class="mini">Score ${resource.risk.score} • Blast radius ${resource.risk.blastRadius}</div>
             <div class="mini">${escapeHtml(resource.changeDriver.classification)} • cost ${escapeHtml(resource.costInsights.estimatedChange)}</div>
           </td>
@@ -594,8 +634,16 @@ function renderInlineDetail(resource) {
             <dt>Labels</dt>
             <dd><div class="badge-row">${resource.labels.map((label) => renderBadge("neutral", label)).join("") || renderBadge("neutral", "none")}</div></dd>
             <dt>Risk</dt>
-            <dd>${renderBadge(resource.risk.level, `${resource.risk.level} risk`)} <span class="mini">score ${resource.risk.score}, blast radius ${resource.risk.blastRadius}</span></dd>
+            <dd>${renderBadge(resource.risk.level, `${resource.risk.level} risk`)} ${renderDecisionBadge(resource.reviewDecision.decision)} <span class="mini">score ${resource.risk.score}, blast radius ${resource.risk.blastRadius}</span></dd>
           </dl>
+        </section>
+
+        <section class="detail-card">
+          <h4>Review Decision</h4>
+          <ul class="field-list">
+            <li>${renderDecisionBadge(resource.reviewDecision.decision)}</li>
+            <li>${escapeHtml(resource.reviewDecision.reason)}</li>
+          </ul>
         </section>
 
         <section class="detail-card">
@@ -752,6 +800,7 @@ function getVisibleResources() {
     if (state.filters.module !== "all" && resource.module !== state.filters.module) return false;
     if (state.filters.provider !== "all" && resource.provider !== state.filters.provider) return false;
     if (state.filters.label !== "all" && !resource.labels.includes(state.filters.label)) return false;
+    if (state.filters.decision !== "all" && resource.reviewDecision.decision !== state.filters.decision) return false;
     if (state.filters.search) {
       const haystack = [
         resource.address,
@@ -772,6 +821,11 @@ function getVisibleResources() {
 }
 
 function compareResources(left, right, sortMode) {
+  if (sortMode === "decision") {
+    return compareDecision(left.reviewDecision.decision, right.reviewDecision.decision)
+      || right.risk.score - left.risk.score
+      || left.address.localeCompare(right.address);
+  }
   if (sortMode === "address") return left.address.localeCompare(right.address);
   if (sortMode === "module") return left.module.localeCompare(right.module);
   if (sortMode === "provider") return left.provider.localeCompare(right.provider);
@@ -816,6 +870,140 @@ function inferRootFolder(files) {
 
 function renderBadge(kind, label) {
   return `<span class="badge ${kind}">${escapeHtml(label)}</span>`;
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = state.theme;
+  elements.themeToggle.textContent = state.theme === "dark" ? "Light Mode" : "Dark Mode";
+  elements.themeToggle.setAttribute("aria-pressed", String(state.theme === "dark"));
+}
+
+function readStoredTheme() {
+  try {
+    return localStorage.getItem("viewtfplan-theme") === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function storeTheme(theme) {
+  try {
+    localStorage.setItem("viewtfplan-theme", theme);
+  } catch {
+    // Theme persistence is optional; ignore storage failures.
+  }
+}
+
+function renderDecisionBadge(decision) {
+  const kind = decision === "blocked" ? "high" : decision === "manual-review" ? "warn" : "low";
+  const label = decision === "manual-review" ? "manual review" : decision.replace("-", " ");
+  return renderBadge(kind, label);
+}
+
+function compareDecision(left, right) {
+  const order = { blocked: 0, "manual-review": 1, "auto-apply": 2 };
+  return (order[left] ?? 99) - (order[right] ?? 99);
+}
+
+function buildJsonExport(plan) {
+  const blocked = plan.resources.filter((resource) => resource.reviewDecision.decision === "blocked").map(exportResourceReview);
+  const manualReview = plan.resources.filter((resource) => resource.reviewDecision.decision === "manual-review").map(exportResourceReview);
+  const autoApply = plan.resources.filter((resource) => resource.reviewDecision.decision === "auto-apply").map(exportResourceReview);
+  const topRisks = plan.resources
+    .slice()
+    .sort((left, right) => right.risk.score - left.risk.score || left.address.localeCompare(right.address))
+    .slice(0, 10)
+    .map(exportResourceReview);
+
+  return {
+    metadata: plan.metadata,
+    summary: plan.summary,
+    review: {
+      blocked,
+      manualReview,
+      autoApply,
+      topRisks,
+    },
+  };
+}
+
+function exportResourceReview(resource) {
+  return {
+    address: resource.address,
+    action: resource.action,
+    decision: resource.reviewDecision.decision,
+    decisionReason: resource.reviewDecision.reason,
+    riskLevel: resource.risk.level,
+    riskScore: resource.risk.score,
+    blastRadius: resource.risk.blastRadius,
+    labels: resource.labels,
+    changedFields: resource.changedFields,
+    estimatedCostChange: resource.costInsights.estimatedChange,
+    changeDriver: resource.changeDriver.classification,
+    policyChecks: resource.policyChecks,
+  };
+}
+
+function buildMarkdownExport(plan) {
+  const blocked = plan.resources.filter((resource) => resource.reviewDecision.decision === "blocked");
+  const manual = plan.resources.filter((resource) => resource.reviewDecision.decision === "manual-review");
+  const topRisks = plan.resources
+    .slice()
+    .sort((left, right) => right.risk.score - left.risk.score || left.address.localeCompare(right.address))
+    .slice(0, 10);
+
+  return [
+    "# Terraform plan review summary",
+    "",
+    `- Plan: ${plan.metadata.filename || "unknown"}`,
+    `- Terraform: ${plan.metadata.terraformVersion || "unknown"}`,
+    `- Workspace: ${plan.metadata.workspace || "unknown"}`,
+    `- Resources: ${plan.summary.totalResources}`,
+    `- Blocked: ${plan.summary.decisionCounts.blocked}`,
+    `- Manual review: ${plan.summary.decisionCounts["manual-review"]}`,
+    `- Auto apply: ${plan.summary.decisionCounts["auto-apply"]}`,
+    `- Replacements: ${plan.summary.replacements}`,
+    `- High risk: ${plan.summary.highRisk}`,
+    `- Policy issues: ${plan.summary.policyIssues}`,
+    "",
+    "## Gate recommendation",
+    "",
+    blocked.length > 0
+      ? `Do not auto-apply. ${blocked.length} resource change${blocked.length === 1 ? "" : "s"} are classified as blocked.`
+      : manual.length > 0
+        ? `Manual approval required. ${manual.length} resource change${manual.length === 1 ? "" : "s"} need reviewer sign-off.`
+        : "Eligible for auto-apply based on current heuristics.",
+    "",
+    "## Top risks",
+    "",
+    ...topRisks.map((resource) => `- ${resource.address}: ${resource.action}, ${resource.risk.level} risk, ${resource.reviewDecision.decision}, blast radius ${resource.risk.blastRadius}`),
+    "",
+    "## Blocked changes",
+    "",
+    ...(blocked.length > 0 ? blocked.map((resource) => `- ${resource.address}: ${resource.reviewDecision.reason}`) : ["- None"]),
+    "",
+    "## Manual review changes",
+    "",
+    ...(manual.length > 0 ? manual.map((resource) => `- ${resource.address}: ${resource.reviewDecision.reason}`) : ["- None"]),
+    "",
+  ].join("\n");
+}
+
+function baseExportFilename() {
+  const source = state.plan?.metadata.filename || "plan-review";
+  return source.replace(/\.json$/i, "").replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "") || "plan-review";
+}
+
+function downloadFile(filename, content) {
+  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
 }
 
 function setError(message) {

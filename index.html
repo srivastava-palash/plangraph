@@ -18,7 +18,10 @@
           </p>
         </div>
         <div class="hero-card">
-          <p>v1 focus</p>
+          <div class="hero-card-top">
+            <p>v1 focus</p>
+            <button id="theme-toggle" class="secondary theme-toggle" type="button" aria-pressed="false">Dark Mode</button>
+          </div>
           <ul>
             <li>Readable change review</li>
             <li>Deterministic labels</li>
@@ -112,9 +115,14 @@
               <select id="label-filter"></select>
             </label>
             <label>
+              <span>Decision</span>
+              <select id="decision-filter"></select>
+            </label>
+            <label>
               <span>Sort</span>
               <select id="sort-select">
                 <option value="risk">Risk first</option>
+                <option value="decision">Decision</option>
                 <option value="address">Address</option>
                 <option value="module">Module</option>
                 <option value="provider">Provider</option>
@@ -131,6 +139,18 @@
                 <option value="foundational">Foundational only</option>
               </select>
             </label>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="section-head">
+            <h2>Review Export</h2>
+            <p>Generate a compact artifact for pull requests, approvals, and pipeline archives.</p>
+          </div>
+          <div class="actions export-actions">
+            <button id="export-markdown" class="secondary">Export Markdown Summary</button>
+            <button id="export-json" class="secondary">Export Review JSON</button>
+            <span id="export-status" class="status">Load a plan to enable export.</span>
           </div>
         </section>
 

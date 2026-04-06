@@ -49,10 +49,12 @@ npm test
 ## Current v1 behavior
 
 - Summary cards for total resources, action counts, replacements, modules, and providers.
+- Approval-oriented review buckets for `blocked`, `manual review`, and `auto apply`.
 - Sortable/filterable table for resource changes with inline expandable details.
 - Dedicated diagram mode for plan-derived dependency and impact visualization.
 - Deterministic labels such as `networking`, `iam`, `compute`, `database`, `replacement`, and `scale-like change`.
 - Risk scoring with blast-radius hints and explicit reasons for high-risk rows.
+- Exportable Markdown and JSON review artifacts for pull requests and CI archives.
 - Optional provider schema ingestion from `terraform providers schema -json`.
 - Field-level enrichment for sensitive/computed/force-replacement hints when schema data is available.
 - Resource and provider documentation links for supported providers.

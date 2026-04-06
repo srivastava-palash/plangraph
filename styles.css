@@ -26,6 +26,30 @@
   --sans: "Avenir Next", "Segoe UI", sans-serif;
 }
 
+:root[data-theme="dark"] {
+  --bg: #101716;
+  --panel: rgba(18, 27, 26, 0.92);
+  --panel-strong: #16201f;
+  --ink: #edf4ef;
+  --muted: #9fb1aa;
+  --border: rgba(203, 227, 216, 0.14);
+  --accent: #8cd0bc;
+  --accent-soft: rgba(80, 132, 118, 0.22);
+  --danger: #ff9f8e;
+  --danger-soft: rgba(123, 56, 45, 0.34);
+  --warn: #f0d37a;
+  --warn-soft: rgba(122, 101, 32, 0.3);
+  --create: #7fe0ba;
+  --create-soft: rgba(36, 99, 79, 0.34);
+  --delete: #f1a69b;
+  --delete-soft: rgba(124, 58, 47, 0.34);
+  --update: #e1c86f;
+  --update-soft: rgba(117, 93, 30, 0.34);
+  --replace: #d2b1ff;
+  --replace-soft: rgba(94, 61, 137, 0.32);
+  --shadow: 0 28px 80px rgba(0, 0, 0, 0.34);
+}
+
 * {
   box-sizing: border-box;
 }
@@ -132,6 +156,22 @@ h1 {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
+}
+
+.hero-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.hero-card-top p {
+  margin: 0;
+}
+
+.theme-toggle {
+  white-space: nowrap;
 }
 
 .hero-card ul {
@@ -485,6 +525,11 @@ textarea {
   align-items: center;
   gap: 12px;
   margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.export-actions {
+  margin-top: 0;
 }
 
 button {
@@ -586,7 +631,7 @@ td {
 th {
   position: sticky;
   top: 0;
-  background: rgba(255, 253, 249, 0.96);
+  background: color-mix(in srgb, var(--panel-strong) 96%, transparent);
   z-index: 1;
   font-size: 0.82rem;
   text-transform: uppercase;
@@ -852,6 +897,64 @@ tbody tr.inline-detail-row:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+:root[data-theme="dark"] html {
+  background:
+    radial-gradient(circle at top left, rgba(34, 77, 68, 0.6), transparent 30%),
+    radial-gradient(circle at top right, rgba(103, 74, 33, 0.46), transparent 26%),
+    linear-gradient(180deg, #15211f 0%, var(--bg) 56%, #0d1414 100%);
+  background-color: var(--bg);
+}
+
+:root[data-theme="dark"] body {
+  background:
+    radial-gradient(circle at top left, rgba(34, 77, 68, 0.6), transparent 30%),
+    radial-gradient(circle at top right, rgba(103, 74, 33, 0.46), transparent 26%),
+    linear-gradient(180deg, #15211f 0%, var(--bg) 56%, #0d1414 100%);
+  background-color: var(--bg);
+}
+
+:root[data-theme="dark"] .privacy-banner {
+  background: rgba(80, 132, 118, 0.16);
+}
+
+:root[data-theme="dark"] .diagram-canvas {
+  background:
+    radial-gradient(circle at top left, rgba(80, 132, 118, 0.18), transparent 28%),
+    linear-gradient(180deg, rgba(20, 29, 28, 0.98), rgba(14, 21, 20, 0.96));
+}
+
+:root[data-theme="dark"] tbody tr:hover,
+:root[data-theme="dark"] tbody tr.selected {
+  background: rgba(140, 208, 188, 0.12);
+}
+
+:root[data-theme="dark"] tbody tr.risk-high {
+  background: rgba(255, 159, 142, 0.08);
+}
+
+:root[data-theme="dark"] tbody tr.risk-medium {
+  background: rgba(240, 211, 122, 0.06);
+}
+
+:root[data-theme="dark"] tbody tr.risk-high:hover,
+:root[data-theme="dark"] tbody tr.risk-high.selected {
+  background: rgba(255, 159, 142, 0.14);
+}
+
+:root[data-theme="dark"] tbody tr.risk-medium:hover,
+:root[data-theme="dark"] tbody tr.risk-medium.selected {
+  background: rgba(240, 211, 122, 0.11);
+}
+
+:root[data-theme="dark"] tbody tr.inline-detail-row,
+:root[data-theme="dark"] tbody tr.inline-detail-row:hover {
+  background: rgba(140, 208, 188, 0.04);
+}
+
+:root[data-theme="dark"] .json-block {
+  background: #0f1515;
 }
 
 @media (max-width: 1100px) {

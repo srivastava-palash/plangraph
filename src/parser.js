@@ -141,6 +141,7 @@ function normalizeResource(resource, index, schemaIndex) {
   normalized.costInsights = buildCostInsights(normalized, before, after);
   normalized.policyChecks = buildPolicyChecks(normalized, before, after);
   normalized.changeDriver = inferChangeDriver(normalized, before, after);
+  normalized.reviewDecision = buildReviewDecision(normalized);
   return normalized;
 }
 
@@ -160,6 +161,7 @@ function buildSummary(resources) {
     if (resource.costInsights.estimatedChange !== "none") summary.estimatedCostChanges += 1;
     summary.policyIssues += resource.policyChecks.filter((check) => check.severity !== "info").length;
     if (resource.changeDriver.classification === "drift-likely") summary.driftLikely += 1;
+    summary.decisionCounts[resource.reviewDecision.decision] += 1;
 
     modules.add(resource.module);
     providers.add(resource.provider);
@@ -631,6 +633,47 @@ function inferChangeDriver(resource, before, after) {
   return {
     classification: "config-driven",
     reason: "The change shape looks more like a planned config mutation than external drift.",
+  };
+}
+
+function buildReviewDecision(resource) {
+  const hasHighPolicyIssue = resource.policyChecks.some((check) => check.severity === "high");
+  const hasMediumPolicyIssue = resource.policyChecks.some((check) => check.severity === "medium");
+  const touchesStatefulResource = resource.labels.includes("database");
+  const changeNeedsJudgment = resource.changeDriver.classification === "drift-likely";
+  const ambiguousChange = resource.changeDriver.classification === "review-needed";
+  const costNeedsReview = ["increase", "review"].includes(resource.costInsights.estimatedChange);
+  const dependencyHeavy = resource.risk.blastRadius >= 3;
+
+  if (
+    hasHighPolicyIssue ||
+    (resource.action === "delete" && dependencyHeavy) ||
+    (resource.replacement && touchesStatefulResource) ||
+    (resource.risk.level === "high" && (resource.replacement || dependencyHeavy))
+  ) {
+    return {
+      decision: "blocked",
+      reason: "High-risk or policy-sensitive change should not auto-apply.",
+    };
+  }
+
+  if (
+    resource.risk.level === "high" ||
+    resource.replacement ||
+    hasMediumPolicyIssue ||
+    changeNeedsJudgment ||
+    costNeedsReview ||
+    (ambiguousChange && resource.risk.level !== "low")
+  ) {
+    return {
+      decision: "manual-review",
+      reason: "Change has operational or policy signals that warrant reviewer sign-off.",
+    };
+  }
+
+  return {
+    decision: "auto-apply",
+    reason: "No strong risk, policy, or cost signals were detected.",
   };
 }
 
