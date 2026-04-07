@@ -36,8 +36,33 @@ Optional schema enrichment:
 terraform providers schema -json > provider-schema.json
 ```
 
+Optional local policy rules:
+
+```yaml
+includeDefaults: true
+rules:
+  - type: required-tags
+    tags: [owner, env, service]
+    severity: medium
+  - type: required-true
+    resourceTypes: [aws_db_instance]
+    field: storage_encrypted
+    severity: high
+  - type: disallow-action
+    actions: [delete]
+    workspaces: [prod]
+    severity: high
+  - type: annotate
+    resourceTypes: [aws_db_instance]
+    team: database-platform
+    runbook: https://internal.example/runbooks/db
+    rollbackNotes: Restore from latest snapshot before retry.
+    serviceImpactTags: [stateful, customer-data]
+```
+
 Load `plan.json` with the file picker or paste the JSON into the app.
 Upload `provider-schema.json` to enrich field descriptions, replacement hints, and docs metadata.
+Upload a JSON or YAML policy config to enforce local review rules such as required tags, encryption, forbidden values, naming patterns, public ingress, or workspace-specific delete bans.
 Upload a Terraform folder to enable source-backed explanation, collateral preview, and draft patch suggestions.
 
 ## Tests
@@ -55,6 +80,8 @@ npm test
 - Deterministic labels such as `networking`, `iam`, `compute`, `database`, `replacement`, and `scale-like change`.
 - Risk scoring with blast-radius hints and explicit reasons for high-risk rows.
 - Exportable Markdown and JSON review artifacts for pull requests and CI archives.
+- Configurable policy checks from local JSON or YAML files, with optional built-in defaults.
+- Rule-driven operational metadata such as owner/team, runbook links, rollback notes, and service impact tags.
 - Optional provider schema ingestion from `terraform providers schema -json`.
 - Field-level enrichment for sensitive/computed/force-replacement hints when schema data is available.
 - Resource and provider documentation links for supported providers.

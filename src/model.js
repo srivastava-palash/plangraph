@@ -6,9 +6,11 @@ export function emptyNormalizedPlan() {
     metadata: {
       filename: null,
       schemaFilename: null,
+      policyFilename: null,
       generatedAt: null,
       terraformVersion: null,
       workspace: null,
+      variableValues: {},
     },
     summary: {
       totalResources: 0,

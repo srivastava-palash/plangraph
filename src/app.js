@@ -1,4 +1,4 @@
-import { parseAndNormalizePlan, parseProviderSchema } from "./parser.js";
+import { parseAndNormalizePlan, parsePolicyConfig, parseProviderSchema } from "./parser.js";
 import { SAMPLE_PLAN } from "./sample-plan.js";
 import { SAMPLE_PROVIDER_SCHEMA } from "./sample-schema.js";
 import { buildChangeAdvice } from "./change-advisor.js";
@@ -18,8 +18,11 @@ const state = {
   plan: null,
   providerSchema: null,
   providerSchemaFilename: null,
+  policyConfig: null,
+  policyConfigFilename: null,
   sourceFiles: [],
   adviceByResourceId: {},
+  reviewedResourceIds: new Set(),
   theme: readStoredTheme(),
   view: "table",
   selectedResourceId: null,
@@ -41,6 +44,7 @@ const state = {
 const elements = {
   fileInput: document.querySelector("#file-input"),
   schemaInput: document.querySelector("#schema-input"),
+  policyInput: document.querySelector("#policy-input"),
   sourceInput: document.querySelector("#source-input"),
   jsonInput: document.querySelector("#json-input"),
   parseButton: document.querySelector("#parse-json"),
@@ -48,6 +52,7 @@ const elements = {
   themeToggle: document.querySelector("#theme-toggle"),
   status: document.querySelector("#status"),
   schemaStatus: document.querySelector("#schema-status"),
+  policyStatus: document.querySelector("#policy-status"),
   sourceStatus: document.querySelector("#source-status"),
   errorMessage: document.querySelector("#error-message"),
   exportStatus: document.querySelector("#export-status"),
@@ -101,6 +106,13 @@ function bindEvents() {
     loadSchema(text, file.name);
   });
 
+  elements.policyInput.addEventListener("change", async (event) => {
+    const [file] = event.target.files || [];
+    if (!file) return;
+    const text = await file.text();
+    loadPolicyConfig(text, file.name);
+  });
+
   elements.sourceInput.addEventListener("change", async (event) => {
     const files = Array.from(event.target.files || []).filter(isTerraformSourceFile);
     if (files.length === 0) return;
@@ -151,6 +163,9 @@ function bindEvents() {
     elements.jsonInput.value = sample;
     state.providerSchema = SAMPLE_PROVIDER_SCHEMA;
     state.providerSchemaFilename = "sample-provider-schema.json";
+    state.policyConfig = null;
+    state.policyConfigFilename = null;
+    elements.policyStatus.textContent = "No policy config loaded. Built-in policy heuristics stay active.";
     state.sourceFiles = [
       {
         filename: "network.tf",
@@ -287,9 +302,12 @@ function loadPlan(jsonText, filename) {
       filename,
       providerSchema: state.providerSchema,
       schemaFilename: state.providerSchemaFilename,
+      policyConfig: state.policyConfig,
+      policyFilename: state.policyConfigFilename,
     });
     clearError();
     state.plan = plan;
+    state.reviewedResourceIds = new Set();
     state.selectedResourceId = null;
     state.selectedDiagramNodeId = plan.graph.nodes[0]?.id || null;
     state.adviceByResourceId = buildChangeAdvice(plan, state.sourceFiles);
@@ -322,6 +340,28 @@ function loadSchema(jsonText, filename) {
   }
 }
 
+function loadPolicyConfig(text, filename) {
+  if (!text.trim()) {
+    setError("Upload a policy config before parsing.");
+    return;
+  }
+
+  try {
+    state.policyConfig = parsePolicyConfig(text, filename);
+    state.policyConfigFilename = filename;
+    clearError();
+    const ruleCount = state.policyConfig.rules.length;
+    elements.policyStatus.textContent = `Loaded policy config from ${filename} with ${ruleCount} rule${ruleCount === 1 ? "" : "s"}.`;
+    if (elements.jsonInput.value.trim()) {
+      loadPlan(elements.jsonInput.value, state.plan?.metadata.filename || "pasted-plan.json");
+    } else {
+      render();
+    }
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
 function render() {
   renderSummary();
   renderFilters();
@@ -342,6 +382,7 @@ function renderSummary() {
     metadata.terraformVersion ? `Terraform ${metadata.terraformVersion}` : null,
     metadata.workspace ? `Workspace ${metadata.workspace}` : null,
     metadata.schemaFilename ? `Schema ${metadata.schemaFilename}` : null,
+    metadata.policyFilename ? `Policy ${metadata.policyFilename}` : null,
   ]
     .filter(Boolean)
     .join(" • ");
@@ -402,6 +443,7 @@ function renderView() {
 function renderRows() {
   const resources = getVisibleResources();
   const visibleKeys = visibleColumnKeys();
+  const reviewedCount = resources.filter((resource) => isReviewed(resource.id)).length;
 
   if (!state.plan) {
     elements.tableSubtitle.textContent = "No resources loaded.";
@@ -409,7 +451,7 @@ function renderRows() {
     return;
   }
 
-  elements.tableSubtitle.textContent = `${resources.length} of ${state.plan.resources.length} resources shown.`;
+  elements.tableSubtitle.textContent = `${resources.length} of ${state.plan.resources.length} resources shown • ${reviewedCount} reviewed.`;
 
   if (resources.length === 0) {
     elements.rows.innerHTML = `<tr><td colspan="${visibleKeys.length}" class="table-empty">No resources match the current filters.</td></tr>`;
@@ -418,9 +460,34 @@ function renderRows() {
 
   elements.rows.innerHTML = resources
     .map((resource) => {
+      if (isReviewed(resource.id)) {
+        return `
+          <tr data-resource-id="${resource.id}" class="reviewed-row">
+            <td colspan="${visibleKeys.length}" class="reviewed-cell">
+              <label class="review-toggle" aria-label="Mark ${escapeHtml(resource.address)} as not reviewed">
+                <input type="checkbox" data-review-toggle="${resource.id}" checked />
+                <span class="review-toggle-mark"></span>
+              </label>
+              <div class="reviewed-summary">
+                <code>${escapeHtml(resource.address)}</code>
+                <div class="badge-row">
+                  ${renderBadge(resource.action, resource.action)}
+                  ${renderDecisionBadge(resource.reviewDecision.decision)}
+                  ${renderBadge("low", "reviewed")}
+                </div>
+              </div>
+            </td>
+          </tr>
+        `;
+      }
+
       const summaryRow = `
         <tr data-resource-id="${resource.id}" class="${resource.id === state.selectedResourceId ? "selected" : ""} risk-${resource.risk.level}">
           <td class="address-cell ${cellHidden("address")}">
+            <label class="review-toggle" aria-label="Mark ${escapeHtml(resource.address)} as reviewed">
+              <input type="checkbox" data-review-toggle="${resource.id}" />
+              <span class="review-toggle-mark"></span>
+            </label>
             <code>${escapeHtml(resource.address)}</code>
             <span class="mini">${escapeHtml(resource.resourceType)}</span>
           </td>
@@ -461,7 +528,21 @@ function renderRows() {
 
   elements.rows.querySelectorAll("tr[data-resource-id]").forEach((row) => {
     row.addEventListener("click", () => {
+      if (isReviewed(row.dataset.resourceId)) return;
       state.selectedResourceId = state.selectedResourceId === row.dataset.resourceId ? null : row.dataset.resourceId;
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("input[data-review-toggle]").forEach((input) => {
+    input.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+
+    input.addEventListener("change", (event) => {
+      const resourceId = event.target.dataset.reviewToggle;
+      if (!resourceId) return;
+      setReviewed(resourceId, event.target.checked);
       renderRows();
     });
   });
@@ -647,6 +728,22 @@ function renderInlineDetail(resource) {
         </section>
 
         <section class="detail-card">
+          <h4>Operational Context</h4>
+          <dl class="kv">
+            <dt>Owner</dt>
+            <dd>${escapeHtml(resource.operationalContext.owner || "Unknown")}</dd>
+            <dt>Team</dt>
+            <dd>${escapeHtml(resource.operationalContext.team || "Unknown")}</dd>
+            <dt>Runbook</dt>
+            <dd>${resource.operationalContext.runbook ? `<a class="doc-link" href="${escapeHtml(resource.operationalContext.runbook)}" target="_blank" rel="noreferrer">Open Runbook</a>` : "Not provided"}</dd>
+            <dt>Rollback</dt>
+            <dd>${escapeHtml(resource.operationalContext.rollbackNotes || "Not provided")}</dd>
+            <dt>Impact Tags</dt>
+            <dd><div class="badge-row">${resource.operationalContext.serviceImpactTags.map((tag) => renderBadge("neutral", tag)).join("") || renderBadge("neutral", "none")}</div></dd>
+          </dl>
+        </section>
+
+        <section class="detail-card">
           <h4>Risk Analysis</h4>
           <ul class="field-list">
             ${resource.risk.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("") || "<li>No elevated risk signals detected.</li>"}
@@ -665,7 +762,7 @@ function renderInlineDetail(resource) {
         <section class="detail-card">
           <h4>Policy Checks</h4>
           <ul class="field-list">
-            ${resource.policyChecks.map((check) => `<li>${renderBadge(check.severity === "info" ? "neutral" : check.severity === "high" ? "high" : "warn", check.severity)} ${escapeHtml(check.message)}</li>`).join("")}
+            ${resource.policyChecks.map((check) => `<li>${renderBadge(check.severity === "info" ? "neutral" : check.severity === "high" ? "high" : "warn", check.severity)} ${check.source ? renderBadge("neutral", check.source) : ""} ${escapeHtml(check.message)}</li>`).join("")}
           </ul>
         </section>
 
@@ -708,6 +805,22 @@ function renderInlineDetail(resource) {
           <h4>Why It Exists</h4>
           <ul class="field-list">
             ${advice?.whyItExists?.map((item) => `<li>${escapeHtml(item)}</li>`).join("") || "<li>No explanation available.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Module Input Trace</h4>
+          <p class="mini">${escapeHtml(advice?.moduleInputTrace?.summary || "Load Terraform source files to trace module input drivers.")}</p>
+          <ul class="field-list">
+            ${advice?.moduleInputTrace?.traces?.map((trace) => `
+              <li>
+                <code>${escapeHtml(trace.inputName)}</code> drove <code>${escapeHtml(trace.resourceField)}</code>
+                ${trace.resolvedValue !== null ? `<span class="mini">current value ${escapeHtml(formatValue(trace.resolvedValue))}</span>` : ""}
+                ${trace.expression ? `<div class="mini">module call: ${escapeHtml(trace.expression)}</div>` : ""}
+                ${trace.moduleCallFile ? `<div class="mini">call site ${escapeHtml(trace.moduleCallFile)}:${trace.moduleCallLine}</div>` : ""}
+                <div class="mini">resource site ${escapeHtml(trace.resourceFile)}:${trace.resourceLine} • ${escapeHtml(trace.confidence)} confidence</div>
+              </li>
+            `).join("") || "<li>No module-input trace available for this resource.</li>"}
           </ul>
         </section>
 
@@ -838,6 +951,20 @@ function visibleColumnKeys() {
   return COLUMN_CONFIG.filter((column) => state.visibleColumns[column.key]).map((column) => column.key);
 }
 
+function isReviewed(resourceId) {
+  return state.reviewedResourceIds.has(resourceId);
+}
+
+function setReviewed(resourceId, reviewed) {
+  if (reviewed) {
+    state.reviewedResourceIds.add(resourceId);
+    if (state.selectedResourceId === resourceId) state.selectedResourceId = null;
+    return;
+  }
+
+  state.reviewedResourceIds.delete(resourceId);
+}
+
 function columnByKey(key) {
   return COLUMN_CONFIG.find((column) => column.key === key);
 }
@@ -928,6 +1055,7 @@ function buildJsonExport(plan) {
 }
 
 function exportResourceReview(resource) {
+  const advice = state.adviceByResourceId[resource.id] || {};
   return {
     address: resource.address,
     action: resource.action,
@@ -940,7 +1068,9 @@ function exportResourceReview(resource) {
     changedFields: resource.changedFields,
     estimatedCostChange: resource.costInsights.estimatedChange,
     changeDriver: resource.changeDriver.classification,
+    moduleInputTrace: advice.moduleInputTrace || null,
     policyChecks: resource.policyChecks,
+    operationalContext: resource.operationalContext,
   };
 }
 
@@ -951,6 +1081,12 @@ function buildMarkdownExport(plan) {
     .slice()
     .sort((left, right) => right.risk.score - left.risk.score || left.address.localeCompare(right.address))
     .slice(0, 10);
+  const traced = plan.resources
+    .map((resource) => ({
+      resource,
+      trace: state.adviceByResourceId[resource.id]?.moduleInputTrace,
+    }))
+    .filter(({ trace }) => trace?.traces?.length > 0);
 
   return [
     "# Terraform plan review summary",
@@ -985,6 +1121,14 @@ function buildMarkdownExport(plan) {
     "## Manual review changes",
     "",
     ...(manual.length > 0 ? manual.map((resource) => `- ${resource.address}: ${resource.reviewDecision.reason}`) : ["- None"]),
+    "",
+    "## Module input traces",
+    "",
+    ...(traced.length > 0
+      ? traced.map(({ resource, trace }) =>
+        `- ${resource.address}: ${trace.traces.map((item) => `${item.inputName} -> ${item.resourceField}`).join(", ")}`
+      )
+      : ["- None"]),
     "",
   ].join("\n");
 }
@@ -1024,4 +1168,9 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function formatValue(value) {
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
 }

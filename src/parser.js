@@ -12,6 +12,10 @@ const SENSITIVE_HINTS = ["password", "secret", "token", "key", "private", "certi
 const FORCE_REPLACE_HINTS = ["name", "engine", "instance_class", "subnet", "cidr", "vpc", "role", "policy"];
 const REQUIRED_TAG_KEYS = ["owner", "env"];
 const COST_FIELD_HINTS = ["instance_type", "instance_class", "allocated_storage", "storage", "desired_capacity", "replicas", "size", "count"];
+const DEFAULT_POLICY_CONFIG = {
+  includeDefaults: true,
+  rules: [],
+};
 
 const DOCS_BASE = {
   aws: "https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/",
@@ -22,9 +26,14 @@ const DOCS_BASE = {
 export function normalizePlan(rawPlan, options = {}) {
   validatePlan(rawPlan);
   const schemaIndex = buildSchemaIndex(options.providerSchema);
+  const policyConfig = normalizePolicyConfig(options.policyConfig);
+  const policyContext = {
+    workspace: rawPlan.variables?.workspace?.value || null,
+    policyConfig,
+  };
 
   const resources = rawPlan.resource_changes.map((resource, index) =>
-    normalizeResource(resource, index, schemaIndex)
+    normalizeResource(resource, index, schemaIndex, policyContext)
   );
 
   const byAddress = new Map(resources.map((resource) => [resource.address, resource]));
@@ -52,9 +61,11 @@ export function normalizePlan(rawPlan, options = {}) {
     metadata: {
       filename: options.filename || null,
       schemaFilename: options.schemaFilename || null,
+      policyFilename: options.policyFilename || null,
       generatedAt: new Date().toISOString(),
       terraformVersion: rawPlan.terraform_version || null,
-      workspace: rawPlan.variables?.workspace?.value || null,
+      workspace: policyContext.workspace,
+      variableValues: extractVariableValues(rawPlan.variables),
     },
     summary: buildSummary(resources),
     graph,
@@ -87,6 +98,31 @@ export function parseProviderSchema(jsonText) {
   return parsed;
 }
 
+export function parsePolicyConfig(text, filename = "policy-config") {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    try {
+      parsed = parseSimpleYaml(text);
+    } catch {
+      throw new Error(`Invalid policy config. Expected JSON or simple YAML in ${filename}.`);
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Unsupported policy config shape. Expected an object with optional includeDefaults and rules.");
+  }
+
+  if ("rules" in parsed && !Array.isArray(parsed.rules)) {
+    throw new Error("Unsupported policy config shape. rules must be an array.");
+  }
+
+  const config = normalizePolicyConfig(parsed);
+  validatePolicyConfig(config);
+  return config;
+}
+
 export function validatePlan(rawPlan) {
   if (!rawPlan || typeof rawPlan !== "object" || Array.isArray(rawPlan)) {
     throw new Error("Unsupported plan shape. Expected a Terraform plan JSON object.");
@@ -97,7 +133,7 @@ export function validatePlan(rawPlan) {
   }
 }
 
-function normalizeResource(resource, index, schemaIndex) {
+function normalizeResource(resource, index, schemaIndex, policyContext) {
   const actions = resource.change?.actions || [];
   const action = classifyAction(actions);
   const before = resource.change?.before ?? null;
@@ -133,13 +169,15 @@ function normalizeResource(resource, index, schemaIndex) {
     },
     labels,
     docs,
+    operationalContext: buildOperationalContext(before, after),
     raw: resource,
   };
 
   normalized.risk = buildRiskProfile(normalized, before, after);
   normalized.capacityInsights = buildCapacityInsights(changedFields, before, after);
   normalized.costInsights = buildCostInsights(normalized, before, after);
-  normalized.policyChecks = buildPolicyChecks(normalized, before, after);
+  normalized.policyChecks = buildPolicyChecks(normalized, before, after, policyContext);
+  normalized.operationalContext = applyOperationalAnnotations(normalized, policyContext);
   normalized.changeDriver = inferChangeDriver(normalized, before, after);
   normalized.reviewDecision = buildReviewDecision(normalized);
   return normalized;
@@ -551,41 +589,338 @@ function buildCostInsights(resource, before, after) {
   };
 }
 
-function buildPolicyChecks(resource, before, after) {
+function buildPolicyChecks(resource, before, after, policyContext = { workspace: null, policyConfig: DEFAULT_POLICY_CONFIG }) {
   const checks = [];
   const tags = after?.tags || before?.tags || {};
 
-  for (const key of REQUIRED_TAG_KEYS) {
-    if (!(key in tags)) {
+  if (policyContext.policyConfig.includeDefaults) {
+    for (const key of REQUIRED_TAG_KEYS) {
+      if (!(key in tags)) {
+        checks.push({
+          severity: "medium",
+          message: `Missing recommended tag: ${key}.`,
+          source: "default",
+        });
+      }
+    }
+
+    if (resource.labels.includes("networking") && isPublicIngressChange(before, after)) {
+      checks.push({
+        severity: "high",
+        message: "Networking change appears to allow public ingress.",
+        source: "default",
+      });
+    }
+
+    if (resource.labels.includes("iam")) {
       checks.push({
         severity: "medium",
-        message: `Missing recommended tag: ${key}.`,
+        message: "IAM-related change should be reviewed for privilege impact.",
+        source: "default",
       });
     }
   }
 
-  if (resource.labels.includes("networking") && isPublicIngressChange(before, after)) {
-    checks.push({
-      severity: "high",
-      message: "Networking change appears to allow public ingress.",
-    });
-  }
-
-  if (resource.labels.includes("iam")) {
-    checks.push({
-      severity: "medium",
-      message: "IAM-related change should be reviewed for privilege impact.",
-    });
-  }
+  checks.push(...runConfiguredPolicyChecks(resource, before, after, tags, policyContext));
 
   if (checks.length === 0) {
     checks.push({
       severity: "info",
       message: "No policy-style issues detected from current heuristics.",
+      source: "default",
     });
   }
 
   return checks;
+}
+
+function normalizePolicyConfig(config = DEFAULT_POLICY_CONFIG) {
+  const safeConfig = config && typeof config === "object" && !Array.isArray(config)
+    ? config
+    : DEFAULT_POLICY_CONFIG;
+
+  return {
+    includeDefaults: safeConfig.includeDefaults !== false,
+    rules: Array.isArray(safeConfig.rules) ? safeConfig.rules.map(normalizePolicyRule) : [],
+  };
+}
+
+function extractVariableValues(variables) {
+  if (!variables || typeof variables !== "object" || Array.isArray(variables)) return {};
+
+  return Object.fromEntries(
+    Object.entries(variables)
+      .filter(([, value]) => value && typeof value === "object" && "value" in value)
+      .map(([key, value]) => [key, value.value])
+  );
+}
+
+function normalizePolicyRule(rule = {}) {
+  return {
+    type: String(rule.type || "").trim(),
+    severity: ["info", "medium", "high"].includes(rule.severity) ? rule.severity : "medium",
+    message: typeof rule.message === "string" && rule.message.trim() ? rule.message.trim() : null,
+    resourceTypes: Array.isArray(rule.resourceTypes) ? rule.resourceTypes.map(String) : [],
+    providers: Array.isArray(rule.providers) ? rule.providers.map(String) : [],
+    labels: Array.isArray(rule.labels) ? rule.labels.map(String) : [],
+    actions: Array.isArray(rule.actions) ? rule.actions.map(String) : [],
+    workspaces: Array.isArray(rule.workspaces) ? rule.workspaces.map(String) : [],
+    tags: Array.isArray(rule.tags) ? rule.tags.map(String) : [],
+    field: typeof rule.field === "string" ? rule.field : null,
+    values: Array.isArray(rule.values) ? rule.values : [],
+    pattern: typeof rule.pattern === "string" ? rule.pattern : null,
+    value: rule.value,
+    owner: typeof rule.owner === "string" ? rule.owner : null,
+    team: typeof rule.team === "string" ? rule.team : null,
+    runbook: typeof rule.runbook === "string" ? rule.runbook : null,
+    rollbackNotes: typeof rule.rollbackNotes === "string" ? rule.rollbackNotes : null,
+    serviceImpactTags: Array.isArray(rule.serviceImpactTags) ? rule.serviceImpactTags.map(String) : [],
+  };
+}
+
+function validatePolicyConfig(config) {
+  for (const rule of config.rules) {
+    if (!rule.type) {
+      throw new Error("Unsupported policy config shape. Each rule requires a type.");
+    }
+
+    if (
+      ["required-tags", "forbidden-values", "required-true", "pattern", "disallow-public-ingress", "disallow-action", "annotate"].includes(rule.type) === false
+    ) {
+      throw new Error(`Unsupported policy rule type: ${rule.type}.`);
+    }
+
+    if (rule.type === "required-tags" && rule.tags.length === 0) {
+      throw new Error("required-tags rules must include at least one tag.");
+    }
+
+    if (["forbidden-values", "required-true", "pattern"].includes(rule.type) && !rule.field) {
+      throw new Error(`${rule.type} rules must include a field.`);
+    }
+
+    if (rule.type === "forbidden-values" && rule.values.length === 0) {
+      throw new Error("forbidden-values rules must include at least one value.");
+    }
+
+    if (rule.type === "pattern" && !rule.pattern) {
+      throw new Error("pattern rules must include a regex pattern.");
+    }
+
+    if (rule.type === "disallow-action" && rule.actions.length === 0) {
+      throw new Error("disallow-action rules must include at least one action.");
+    }
+
+    if (
+      rule.type === "annotate" &&
+      !rule.owner &&
+      !rule.team &&
+      !rule.runbook &&
+      !rule.rollbackNotes &&
+      rule.serviceImpactTags.length === 0
+    ) {
+      throw new Error("annotate rules must include at least one metadata field.");
+    }
+  }
+}
+
+function runConfiguredPolicyChecks(resource, before, after, tags, policyContext) {
+  const checks = [];
+
+  for (const rule of policyContext.policyConfig.rules) {
+    if (!ruleMatchesResource(rule, resource, policyContext.workspace)) continue;
+
+    if (rule.type === "required-tags") {
+      for (const tag of rule.tags) {
+        if (!(tag in tags)) {
+          checks.push(buildPolicyCheck(rule, `Missing required tag: ${tag}.`));
+        }
+      }
+      continue;
+    }
+
+    if (rule.type === "forbidden-values") {
+      const currentValue = getValueAtPath(after ?? before, rule.field);
+      if (rule.values.some((candidate) => valuesEqual(candidate, currentValue))) {
+        checks.push(buildPolicyCheck(rule, `${rule.field} uses a forbidden value: ${currentValue}.`));
+      }
+      continue;
+    }
+
+    if (rule.type === "required-true") {
+      const currentValue = getValueAtPath(after ?? before, rule.field);
+      if (currentValue !== true) {
+        checks.push(buildPolicyCheck(rule, `${rule.field} must be true.`));
+      }
+      continue;
+    }
+
+    if (rule.type === "pattern") {
+      const currentValue = getValueAtPath(after ?? before, rule.field);
+      if (typeof currentValue !== "string" || !new RegExp(rule.pattern).test(currentValue)) {
+        checks.push(buildPolicyCheck(rule, `${rule.field} does not match required pattern ${rule.pattern}.`));
+      }
+      continue;
+    }
+
+    if (rule.type === "disallow-public-ingress" && isPublicIngressChange(before, after)) {
+      checks.push(buildPolicyCheck(rule, "Public ingress is not allowed by policy."));
+      continue;
+    }
+
+    if (rule.type === "disallow-action" && rule.actions.includes(resource.action)) {
+      checks.push(buildPolicyCheck(rule, `${resource.action} actions are not allowed for this scope.`));
+    }
+  }
+
+  return checks;
+}
+
+function buildOperationalContext(before, after) {
+  const tags = after?.tags || before?.tags || {};
+  const impactTags = [tags.service, tags.system, tags.component, tags.tier]
+    .filter((value) => typeof value === "string" && value.trim())
+    .map((value) => value.trim());
+
+  return {
+    owner: typeof tags.owner === "string" ? tags.owner : null,
+    team: typeof tags.team === "string" ? tags.team : null,
+    runbook: typeof tags.runbook === "string" ? tags.runbook : null,
+    rollbackNotes: typeof tags.rollback === "string" ? tags.rollback : null,
+    serviceImpactTags: Array.from(new Set(impactTags)),
+  };
+}
+
+function applyOperationalAnnotations(resource, policyContext) {
+  const context = {
+    owner: resource.operationalContext.owner,
+    team: resource.operationalContext.team,
+    runbook: resource.operationalContext.runbook,
+    rollbackNotes: resource.operationalContext.rollbackNotes,
+    serviceImpactTags: [...resource.operationalContext.serviceImpactTags],
+  };
+
+  for (const rule of policyContext.policyConfig.rules) {
+    if (rule.type !== "annotate") continue;
+    if (!ruleMatchesResource(rule, resource, policyContext.workspace)) continue;
+
+    if (rule.owner) context.owner = context.owner || rule.owner;
+    if (rule.team) context.team = context.team || rule.team;
+    if (rule.runbook) context.runbook = context.runbook || rule.runbook;
+    if (rule.rollbackNotes) context.rollbackNotes = context.rollbackNotes || rule.rollbackNotes;
+    if (rule.serviceImpactTags.length > 0) {
+      context.serviceImpactTags = Array.from(new Set([...context.serviceImpactTags, ...rule.serviceImpactTags]));
+    }
+  }
+
+  return context;
+}
+
+function ruleMatchesResource(rule, resource, workspace) {
+  if (rule.resourceTypes.length > 0 && !rule.resourceTypes.includes(resource.resourceType)) return false;
+  if (rule.providers.length > 0 && !rule.providers.includes(resource.provider)) return false;
+  if (rule.labels.length > 0 && !rule.labels.some((label) => resource.labels.includes(label))) return false;
+  if (rule.actions.length > 0 && !rule.actions.includes(resource.action) && rule.type !== "disallow-action") return false;
+  if (rule.workspaces.length > 0 && !rule.workspaces.includes(workspace || "")) return false;
+  return true;
+}
+
+function buildPolicyCheck(rule, fallbackMessage) {
+  return {
+    severity: rule.severity,
+    message: rule.message || fallbackMessage,
+    source: "config",
+  };
+}
+
+function valuesEqual(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function parseSimpleYaml(text) {
+  const lines = text
+    .replace(/\t/g, "  ")
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "" && !line.trimStart().startsWith("#"));
+
+  const root = {};
+  const stack = [{ indent: -1, container: root }];
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const indent = line.match(/^ */)[0].length;
+    const trimmed = line.trim();
+
+    while (stack.length > 1 && indent <= stack[stack.length - 1].indent) {
+      stack.pop();
+    }
+
+    const parent = stack[stack.length - 1].container;
+
+    if (trimmed.startsWith("- ")) {
+      if (!Array.isArray(parent)) {
+        throw new Error("Invalid YAML list placement.");
+      }
+
+      const itemText = trimmed.slice(2).trim();
+      if (!itemText) {
+        const nextContainer = [];
+        parent.push(nextContainer);
+        stack.push({ indent, container: nextContainer });
+        continue;
+      }
+
+      if (itemText.includes(":")) {
+        const objectItem = {};
+        parent.push(objectItem);
+        const [key, rawValue] = splitYamlKeyValue(itemText);
+        objectItem[key] = parseYamlScalar(rawValue);
+        stack.push({ indent, container: objectItem });
+        continue;
+      }
+
+      parent.push(parseYamlScalar(itemText));
+      continue;
+    }
+
+    const [key, rawValue] = splitYamlKeyValue(trimmed);
+    if (rawValue === "") {
+      const nextLine = lines[index + 1]?.trim() || "";
+      const nextContainer = nextLine.startsWith("- ") ? [] : {};
+      parent[key] = nextContainer;
+      stack.push({ indent, container: nextContainer });
+      continue;
+    }
+
+    parent[key] = parseYamlScalar(rawValue);
+  }
+
+  return root;
+}
+
+function splitYamlKeyValue(line) {
+  const separatorIndex = line.indexOf(":");
+  if (separatorIndex < 0) {
+    throw new Error("Invalid YAML mapping entry.");
+  }
+  const key = line.slice(0, separatorIndex).trim();
+  const rawValue = line.slice(separatorIndex + 1).trim();
+  return [key, rawValue];
+}
+
+function parseYamlScalar(value) {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  if (value === "null") return null;
+  if (/^-?\d+(\.\d+)?$/.test(value)) return Number(value);
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    return value.slice(1, -1);
+  }
+  if (value.startsWith("[") && value.endsWith("]")) {
+    const inner = value.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(",").map((item) => parseYamlScalar(item.trim()));
+  }
+  return value;
 }
 
 function inferChangeDriver(resource, before, after) {

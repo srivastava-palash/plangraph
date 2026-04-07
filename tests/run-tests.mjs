@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { normalizePlan, parseAndNormalizePlan } from "../src/parser.js";
+import { normalizePlan, parseAndNormalizePlan, parsePolicyConfig } from "../src/parser.js";
 import { buildChangeAdvice } from "../src/change-advisor.js";
 
 const tests = [
@@ -203,6 +203,103 @@ const tests = [
     },
   },
   {
+    name: "applies configurable policy rules from json",
+    run() {
+      const plan = normalizePlan({
+        variables: {
+          workspace: { value: "prod" },
+        },
+        resource_changes: [
+          {
+            address: "aws_db_instance.app",
+            type: "aws_db_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { tags: { owner: "platform", env: "prod" }, storage_encrypted: false, instance_class: "db.t3.micro" },
+              after: { tags: { owner: "platform", env: "prod" }, storage_encrypted: false, instance_class: "db.t3.micro" },
+            },
+          },
+        ],
+      }, {
+        policyConfig: parsePolicyConfig(JSON.stringify({
+          includeDefaults: false,
+          rules: [
+            { type: "required-true", field: "storage_encrypted", resourceTypes: ["aws_db_instance"], severity: "high" },
+            { type: "forbidden-values", field: "instance_class", values: ["db.t3.micro"], workspaces: ["prod"], severity: "medium" },
+          ],
+        })),
+      });
+
+      assert.equal(plan.resources[0].policyChecks.length, 2);
+      assert.equal(plan.resources[0].policyChecks.every((check) => check.source === "config"), true);
+      assert.equal(plan.resources[0].reviewDecision.decision, "blocked");
+    },
+  },
+  {
+    name: "parses simple yaml policy config",
+    run() {
+      const config = parsePolicyConfig(`
+includeDefaults: false
+rules:
+  - type: required-tags
+    tags: [owner, env, service]
+    severity: medium
+  - type: disallow-action
+    actions: [delete]
+    workspaces: [prod]
+    severity: high
+      `, "policy.yaml");
+
+      assert.equal(config.includeDefaults, false);
+      assert.equal(config.rules.length, 2);
+      assert.deepEqual(config.rules[0].tags, ["owner", "env", "service"]);
+      assert.deepEqual(config.rules[1].actions, ["delete"]);
+    },
+  },
+  {
+    name: "applies annotation rules for ownership and runbooks",
+    run() {
+      const plan = normalizePlan({
+        variables: {
+          workspace: { value: "prod" },
+        },
+        resource_changes: [
+          {
+            address: "aws_db_instance.app",
+            type: "aws_db_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { tags: { owner: "platform", env: "prod", service: "billing" }, storage_encrypted: true },
+              after: { tags: { owner: "platform", env: "prod", service: "billing" }, storage_encrypted: true },
+            },
+          },
+        ],
+      }, {
+        policyConfig: parsePolicyConfig(JSON.stringify({
+          rules: [
+            {
+              type: "annotate",
+              resourceTypes: ["aws_db_instance"],
+              team: "database-platform",
+              runbook: "https://internal.example/runbooks/db",
+              rollbackNotes: "Restore from latest snapshot before retry.",
+              serviceImpactTags: ["stateful", "customer-data"],
+            },
+          ],
+        })),
+      });
+
+      const resource = plan.resources[0];
+      assert.equal(resource.operationalContext.owner, "platform");
+      assert.equal(resource.operationalContext.team, "database-platform");
+      assert.equal(resource.operationalContext.runbook, "https://internal.example/runbooks/db");
+      assert.match(resource.operationalContext.rollbackNotes, /snapshot/);
+      assert.deepEqual(resource.operationalContext.serviceImpactTags.sort(), ["billing", "customer-data", "stateful"]);
+    },
+  },
+  {
     name: "derives cost capacity and change-driver signals",
     run() {
       const plan = normalizePlan({
@@ -323,6 +420,66 @@ const tests = [
     },
   },
   {
+    name: "traces module inputs into changed module resources when local module source is loaded",
+    run() {
+      const plan = normalizePlan({
+        variables: {
+          instance_type: { value: "t3.large" },
+          desired_capacity: { value: 4 },
+        },
+        resource_changes: [
+          {
+            address: "module.compute.aws_launch_template.api",
+            module_address: "module.compute",
+            type: "aws_launch_template",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { instance_type: "t3.medium" },
+              after: { instance_type: "t3.large" },
+            },
+          },
+          {
+            address: "module.compute.aws_autoscaling_group.api",
+            module_address: "module.compute",
+            type: "aws_autoscaling_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: {
+              actions: ["update"],
+              before: { desired_capacity: 2 },
+              after: { desired_capacity: 4 },
+            },
+          },
+        ],
+      });
+
+      const advice = buildChangeAdvice(plan, [
+        {
+          filename: "main.tf",
+          content: `module "compute" {\n  source = "./modules/compute"\n  instance_type = var.instance_type\n  desired_capacity = var.desired_capacity\n}`,
+        },
+        {
+          filename: "modules/compute/main.tf",
+          content: `resource "aws_launch_template" "api" {\n  instance_type = var.instance_type\n}\n\nresource "aws_autoscaling_group" "api" {\n  desired_capacity = var.desired_capacity\n}`,
+        },
+      ]);
+
+      const launchTemplate = plan.resources.find((resource) => resource.address === "module.compute.aws_launch_template.api");
+      const autoscaling = plan.resources.find((resource) => resource.address === "module.compute.aws_autoscaling_group.api");
+
+      assert.equal(advice[launchTemplate.id].moduleInputTrace.status, "traced");
+      assert.deepEqual(
+        advice[launchTemplate.id].moduleInputTrace.traces.map((trace) => [trace.inputName, trace.resourceField, trace.resolvedValue]),
+        [["instance_type", "instance_type", "t3.large"]]
+      );
+      assert.deepEqual(
+        advice[autoscaling.id].moduleInputTrace.traces.map((trace) => [trace.inputName, trace.resourceField, trace.resolvedValue]),
+        [["desired_capacity", "desired_capacity", 4]]
+      );
+      assert.match(advice[launchTemplate.id].whyItExists.at(-1), /instance_type/);
+    },
+  },
+  {
     name: "classifies high-risk changes as blocked for approval workflows",
     run() {
       const plan = normalizePlan({
@@ -399,6 +556,11 @@ const tests = [
       assert.throws(
         () => parseAndNormalizePlan(JSON.stringify({ foo: "bar" })),
         /Missing resource_changes/
+      );
+
+      assert.throws(
+        () => parsePolicyConfig("rules: ["),
+        /policy config/
       );
     },
   },

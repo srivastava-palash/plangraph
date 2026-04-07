@@ -3,30 +3,23 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>viewtfplan</title>
+    <title>viewlense</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="shell">
       <header class="hero">
         <div>
+          <div class="hero-topline">
+            <button id="theme-toggle" class="secondary theme-toggle" type="button" aria-pressed="false">Dark Mode</button>
+          </div>
           <p class="eyebrow">Terraform Plan Review</p>
           <h1>Review large plans without reading walls of text.</h1>
           <p class="lede">
             Load <code>terraform show -json plan.out</code> output, filter the blast radius,
             and inspect dependencies before apply.
           </p>
-        </div>
-        <div class="hero-card">
-          <div class="hero-card-top">
-            <p>v1 focus</p>
-            <button id="theme-toggle" class="secondary theme-toggle" type="button" aria-pressed="false">Dark Mode</button>
-          </div>
-          <ul>
-            <li>Readable change review</li>
-            <li>Deterministic labels</li>
-            <li>Per-resource impact context</li>
-          </ul>
         </div>
       </header>
 
@@ -50,6 +43,10 @@
               <input id="schema-input" type="file" accept=".json,application/json" />
             </label>
             <label class="file-input">
+              <span>Upload policy config</span>
+              <input id="policy-input" type="file" accept=".json,.yaml,.yml,text/plain,application/json" />
+            </label>
+            <label class="file-input">
               <span>Upload Terraform folder</span>
               <input id="source-input" type="file" accept=".tf,.tfvars,.hcl,text/plain" multiple webkitdirectory directory />
             </label>
@@ -69,6 +66,7 @@
             <span id="status" class="status">No plan loaded.</span>
           </div>
           <p class="mini" id="schema-status">No provider schema loaded. Resource docs and field hints will use built-in fallbacks.</p>
+          <p class="mini" id="policy-status">No policy config loaded. Built-in policy heuristics stay active.</p>
           <p class="mini" id="source-status">No Terraform folder loaded. "Why it exists" and draft patch suggestions stay advisory-only.</p>
           <p class="error" id="error-message" hidden></p>
         </section>
