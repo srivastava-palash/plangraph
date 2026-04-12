@@ -65,6 +65,10 @@
             <button id="parse-json">Parse JSON</button>
             <span id="status" class="status">No plan loaded.</span>
           </div>
+          <div class="reconcile-banner">
+            <strong>Drift Reconciliation</strong>
+            <span>Upload Terraform source files to preview code edits that accept selected UI-made changes into Terraform instead of letting apply overwrite them.</span>
+          </div>
           <p class="mini" id="schema-status">No provider schema loaded. Resource docs and field hints will use built-in fallbacks.</p>
           <p class="mini" id="policy-status">No policy config loaded. Built-in policy heuristics stay active.</p>
           <p class="mini" id="source-status">No Terraform folder loaded. "Why it exists" and draft patch suggestions stay advisory-only.</p>
@@ -99,6 +103,17 @@
             <label>
               <span>Action</span>
               <select id="action-filter"></select>
+            </label>
+            <label>
+              <span>Reconciliation</span>
+              <select id="reconcile-filter">
+                <option value="candidate">Keep UI changes only</option>
+                <option value="all">All changes</option>
+                <option value="drift-likely">Drift-likely only</option>
+                <option value="review-needed">Review-needed only</option>
+                <option value="config-driven">Config-driven only</option>
+                <option value="unknown">Unknown only</option>
+              </select>
             </label>
             <label>
               <span>Module</span>
@@ -199,7 +214,11 @@
         <section class="panel diagram-panel" hidden>
           <div class="section-head">
             <h2>Dependency Diagram</h2>
-            <p id="diagram-subtitle">Load a plan to visualize dependencies and blast radius.</p>
+            <div class="table-controls">
+              <button id="diagram-collapse-all" class="secondary" type="button">Collapse All</button>
+              <button id="diagram-expand-all" class="secondary" type="button">Expand All</button>
+              <p id="diagram-subtitle">Load a plan to visualize dependencies and blast radius.</p>
+            </div>
           </div>
           <div class="diagram-layout">
             <div class="diagram-canvas-wrap">

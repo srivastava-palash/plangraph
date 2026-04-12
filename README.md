@@ -63,7 +63,7 @@ rules:
 Load `plan.json` with the file picker or paste the JSON into the app.
 Upload `provider-schema.json` to enrich field descriptions, replacement hints, and docs metadata.
 Upload a JSON or YAML policy config to enforce local review rules such as required tags, encryption, forbidden values, naming patterns, public ingress, or workspace-specific delete bans.
-Upload a Terraform folder to enable source-backed explanation, collateral preview, and draft patch suggestions.
+Upload a Terraform folder to enable source-backed explanation, collateral preview, draft patch suggestions, and drift-reconciliation patch previews.
 
 ## Tests
 
@@ -84,6 +84,7 @@ npm test
 - Rule-driven operational metadata such as owner/team, runbook links, rollback notes, and service impact tags.
 - Optional provider schema ingestion from `terraform providers schema -json`.
 - Field-level enrichment for sensitive/computed/force-replacement hints when schema data is available.
+- Drift reconciliation controls that let reviewers select changed fields, generate copy-paste Terraform attribute snippets, and preview conservative code edits for simple root attributes.
 - Resource and provider documentation links for supported providers.
 - Grouped graph clusters by module and resource type to keep large plans readable.
 - Per-resource details with changed fields, before/after excerpts, raw JSON, and upstream/downstream dependency context.

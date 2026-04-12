@@ -22,6 +22,7 @@ export function emptyNormalizedPlan() {
       estimatedCostChanges: 0,
       policyIssues: 0,
       driftLikely: 0,
+      reconcileCandidates: 0,
       decisionCounts: {
         "auto-apply": 0,
         "manual-review": 0,

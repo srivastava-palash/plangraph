@@ -2,6 +2,7 @@ import { parseAndNormalizePlan, parsePolicyConfig, parseProviderSchema } from ".
 import { SAMPLE_PLAN } from "./sample-plan.js";
 import { SAMPLE_PROVIDER_SCHEMA } from "./sample-schema.js";
 import { buildChangeAdvice } from "./change-advisor.js";
+import { buildReconciliationAdvice } from "./reconciliation.js";
 
 const COLUMN_CONFIG = [
   { key: "address", label: "Address", minWidth: 280, defaultVisible: true },
@@ -22,7 +23,10 @@ const state = {
   policyConfigFilename: null,
   sourceFiles: [],
   adviceByResourceId: {},
+  reconcileSelectionsByResourceId: {},
+  resolvedFieldsByResourceId: {},
   reviewedResourceIds: new Set(),
+  collapsedDiagramClusterIds: new Set(),
   theme: readStoredTheme(),
   view: "table",
   selectedResourceId: null,
@@ -32,6 +36,7 @@ const state = {
   filters: {
     search: "",
     action: "all",
+    reconcile: "candidate",
     module: "all",
     provider: "all",
     label: "all",
@@ -68,10 +73,13 @@ const elements = {
   diagramPanel: document.querySelector(".diagram-panel"),
   diagramCanvas: document.querySelector("#diagram-canvas"),
   diagramInspector: document.querySelector("#diagram-inspector"),
+  diagramCollapseAll: document.querySelector("#diagram-collapse-all"),
+  diagramExpandAll: document.querySelector("#diagram-expand-all"),
   filters: {
     view: document.querySelector("#view-select"),
     search: document.querySelector("#search-input"),
     action: document.querySelector("#action-filter"),
+    reconcile: document.querySelector("#reconcile-filter"),
     module: document.querySelector("#module-filter"),
     provider: document.querySelector("#provider-filter"),
     label: document.querySelector("#label-filter"),
@@ -165,6 +173,8 @@ function bindEvents() {
     state.providerSchemaFilename = "sample-provider-schema.json";
     state.policyConfig = null;
     state.policyConfigFilename = null;
+    state.reconcileSelectionsByResourceId = {};
+    state.resolvedFieldsByResourceId = {};
     elements.policyStatus.textContent = "No policy config loaded. Built-in policy heuristics stay active.";
     state.sourceFiles = [
       {
@@ -182,6 +192,18 @@ function bindEvents() {
     ];
     elements.sourceStatus.textContent = `Loaded ${state.sourceFiles.length} Terraform source files from sample data.`;
     loadPlan(sample, "sample-plan.json");
+  });
+
+  elements.diagramCollapseAll.addEventListener("click", () => {
+    if (!state.plan) return;
+    collapseAllDiagramClusters();
+    renderDiagram();
+  });
+
+  elements.diagramExpandAll.addEventListener("click", () => {
+    if (!state.plan) return;
+    state.collapsedDiagramClusterIds.clear();
+    renderDiagram();
   });
 
   elements.filters.search.addEventListener("input", (event) => {
@@ -307,6 +329,8 @@ function loadPlan(jsonText, filename) {
     });
     clearError();
     state.plan = plan;
+    state.reconcileSelectionsByResourceId = {};
+    state.resolvedFieldsByResourceId = {};
     state.reviewedResourceIds = new Set();
     state.selectedResourceId = null;
     state.selectedDiagramNodeId = plan.graph.nodes[0]?.id || null;
@@ -399,6 +423,7 @@ function renderSummary() {
     ["High Risk", summary.highRisk],
     ["Cost Signals", summary.estimatedCostChanges],
     ["Policy Issues", summary.policyIssues],
+    ["Keep UI Changes", summary.reconcileCandidates],
     ["Drift Likely", summary.driftLikely],
     ["Foundational", summary.foundationalResources],
     ["Modules", summary.modulesAffected],
@@ -420,6 +445,7 @@ function renderSummary() {
 function renderFilters() {
   const resources = state.plan?.resources || [];
   setSelectOptions(elements.filters.action, ["all", "create", "update", "delete", "replace"], state.filters.action);
+  setSelectOptions(elements.filters.reconcile, ["candidate", "all", "drift-likely", "review-needed", "config-driven", "unknown"], state.filters.reconcile);
   setSelectOptions(elements.filters.module, ["all", ...unique(resources.map((resource) => resource.module))], state.filters.module);
   setSelectOptions(elements.filters.provider, ["all", ...unique(resources.map((resource) => resource.provider))], state.filters.provider);
   setSelectOptions(elements.filters.label, ["all", ...unique(resources.flatMap((resource) => resource.labels))], state.filters.label);
@@ -475,6 +501,7 @@ function renderRows() {
                   ${renderDecisionBadge(resource.reviewDecision.decision)}
                   ${renderBadge("low", "reviewed")}
                 </div>
+                <span class="mini review-summary">${escapeHtml(renderReviewSummary(resource))}</span>
               </div>
             </td>
           </tr>
@@ -497,6 +524,7 @@ function renderRows() {
           <td class="${cellHidden("changes")}">
             <div>${resource.changedFieldCount} field${resource.changedFieldCount === 1 ? "" : "s"}</div>
             <span class="mini">${escapeHtml(resource.changedFields.slice(0, 2).join(", ") || "Structural change")}</span>
+            <span class="mini review-summary">${escapeHtml(renderReviewSummary(resource))}</span>
           </td>
           <td class="${cellHidden("risk")}">
             ${renderBadge(resource.risk.level, `${resource.risk.level} risk`)}
@@ -546,6 +574,62 @@ function renderRows() {
       renderRows();
     });
   });
+
+  elements.rows.querySelectorAll("input[data-reconcile-field]").forEach((input) => {
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("change", (event) => {
+      const { resourceId, reconcileField } = event.target.dataset;
+      if (!resourceId || !reconcileField) return;
+      const currentSelection = new Set(state.reconcileSelectionsByResourceId[resourceId] || []);
+      const currentResolved = new Set(state.resolvedFieldsByResourceId[resourceId] || []);
+
+      if (event.target.checked) {
+        currentSelection.add(reconcileField);
+      } else {
+        currentSelection.delete(reconcileField);
+        currentResolved.delete(reconcileField);
+      }
+
+      state.reconcileSelectionsByResourceId[resourceId] = Array.from(currentSelection).sort();
+      state.resolvedFieldsByResourceId[resourceId] = Array.from(currentResolved).sort();
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("input[data-resolved-field]").forEach((input) => {
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("change", (event) => {
+      const { resourceId, resolvedField } = event.target.dataset;
+      if (!resourceId || !resolvedField) return;
+      const currentSelection = new Set(state.reconcileSelectionsByResourceId[resourceId] || []);
+      const currentResolved = new Set(state.resolvedFieldsByResourceId[resourceId] || []);
+
+      if (event.target.checked) {
+        currentSelection.add(resolvedField);
+        currentResolved.add(resolvedField);
+      } else {
+        currentResolved.delete(resolvedField);
+      }
+
+      state.reconcileSelectionsByResourceId[resourceId] = Array.from(currentSelection).sort();
+      state.resolvedFieldsByResourceId[resourceId] = Array.from(currentResolved).sort();
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("button[data-copy-reconciliation]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const { resourceId, copyKind } = event.currentTarget.dataset;
+      if (!resourceId || !copyKind) return;
+      const copied = await copyReconciliationText(resourceId, copyKind);
+      if (copied) {
+        elements.exportStatus.textContent = copyKind === "preview"
+          ? "Copied reconciliation preview to the clipboard."
+          : "Copied Terraform suggestion to the clipboard.";
+      }
+    });
+  });
 }
 
 function renderDiagram() {
@@ -592,6 +676,14 @@ function renderDiagram() {
     });
   });
 
+  elements.diagramCanvas.querySelectorAll("[data-diagram-cluster-toggle]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleDiagramCluster(button.dataset.diagramClusterToggle);
+      renderDiagram();
+    });
+  });
+
   renderDiagramInspector(selectedNode, diagramData.edges);
 }
 
@@ -620,15 +712,19 @@ function renderDiagramCallouts(diagramData) {
 function renderCluster(cluster, nodes, impactSet, selectedNodeId) {
   const clusterNodes = nodes.filter((node) => cluster.nodeIds.includes(node.id));
   const clusterHighlighted = clusterNodes.some((node) => impactSet.has(node.id));
+  const collapsed = state.collapsedDiagramClusterIds.has(cluster.id);
 
   return `
-    <section class="diagram-cluster ${clusterHighlighted ? "is-highlighted" : ""}">
+    <section class="diagram-cluster ${clusterHighlighted ? "is-highlighted" : ""} ${collapsed ? "is-collapsed" : ""}">
       <div class="diagram-cluster-head">
         <div class="diagram-cluster-title">
           <strong>${escapeHtml(cluster.label)}</strong>
           <span class="provider-badge ${escapeHtml(cluster.provider)}">${escapeHtml(cluster.provider)}</span>
           <span class="diagram-cluster-meta">${cluster.size} resource${cluster.size === 1 ? "" : "s"} • ${cluster.highRiskCount} high risk • ${cluster.replacementCount} replacements</span>
         </div>
+        <button type="button" class="diagram-cluster-toggle" data-diagram-cluster-toggle="${escapeHtml(cluster.id)}" aria-expanded="${collapsed ? "false" : "true"}">
+          ${collapsed ? "Expand" : "Collapse"}
+        </button>
       </div>
       <div class="diagram-node-list">
         ${clusterNodes.map((node) => `
@@ -696,6 +792,15 @@ function renderInlineDetail(resource) {
   const after = JSON.stringify(resource.afterExcerpt, null, 2);
   const raw = JSON.stringify(resource.raw, null, 2);
   const advice = state.adviceByResourceId[resource.id];
+  const selectedFields = getSelectedReconcileFields(resource);
+  const resolvedFields = getResolvedFields(resource);
+  const reconciliation = buildReconciliationAdvice(resource, state.sourceFiles, selectedFields);
+  const resolvedCount = selectedFields.filter((field) => resolvedFields.includes(field)).length;
+  const copyBadgeKind = reconciliation.copy.status === "ready"
+    ? "create"
+    : reconciliation.copy.status === "pending"
+      ? "neutral"
+      : "warn";
 
   return `
     <div class="inline-detail-shell">
@@ -778,6 +883,60 @@ function renderInlineDetail(resource) {
           <h4>Changed Fields</h4>
           <ul class="field-list">
             ${resource.fieldMetadata.map((field) => `<li><code>${escapeHtml(field.field)}</code> ${field.forcesReplacement ? renderBadge("warn", "forces replacement") : ""} ${field.sensitive ? renderBadge("warn", "sensitive") : ""} ${field.computed ? renderBadge("neutral", "computed") : ""}<div class="mini">${escapeHtml(field.description)}</div></li>`).join("") || "<li>No field diff available.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Drift Reconciliation</h4>
+          <p class="mini">Select fields that should be accepted into Terraform code after an out-of-band UI change.</p>
+          ${resource.reconciliation?.reasons?.length ? `<ul class="field-list">${resource.reconciliation.reasons.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""}
+          <div class="badge-row">
+            ${renderBadge("neutral", reconciliation.mode)}
+            ${renderBadge("neutral", `${reconciliation.strategy.target} target`)}
+            ${reconciliation.safeToApply ? renderBadge("create", "safe v1 patch") : renderBadge("warn", "review patch")}
+            ${renderBadge(copyBadgeKind, reconciliation.copy.label)}
+            ${resolvedCount > 0 ? renderBadge("create", `${resolvedCount} resolved`) : renderBadge("neutral", "0 resolved")}
+          </div>
+          <ul class="field-list">
+            ${reconciliation.guidance.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+          </ul>
+          <p class="mini">Checked fields are included in reconciliation. Use the resolved toggle when you have reviewed or handled that field.</p>
+          <div class="reconcile-field-list">
+            ${resource.fieldMetadata.map((field) => `
+              <div class="reconcile-field ${resolvedFields.includes(field.field) ? "is-resolved" : ""}">
+                <label class="reconcile-toggle">
+                  <input
+                    type="checkbox"
+                    data-resource-id="${escapeHtml(resource.id)}"
+                    data-reconcile-field="${escapeHtml(field.field)}"
+                    ${selectedFields.includes(field.field) ? "checked" : ""}
+                    ${!isSelectableReconcileField(field.field) ? "disabled" : ""}
+                  />
+                  <span>Select</span>
+                </label>
+                <div class="reconcile-field-copy">
+                  <span><code>${escapeHtml(field.field)}</code></span>
+                  <span class="mini">${escapeHtml(renderReconcileFieldHint(field.field))}</span>
+                </div>
+                <label class="reconcile-toggle resolve">
+                  <input
+                    type="checkbox"
+                    data-resource-id="${escapeHtml(resource.id)}"
+                    data-resolved-field="${escapeHtml(field.field)}"
+                    ${resolvedFields.includes(field.field) ? "checked" : ""}
+                    ${!selectedFields.includes(field.field) ? "disabled" : ""}
+                  />
+                  <span>Resolved</span>
+                </label>
+              </div>
+            `).join("") || `<p class="mini">No field diff available.</p>`}
+          </div>
+        </section>
+
+        <section class="detail-card">
+          <h4>Nested Drift Details</h4>
+          <ul class="field-list">
+            ${reconciliation.nestedChanges.map((change) => `<li><code>${escapeHtml(change.path)}</code><div class="mini">${escapeHtml(renderValuePreview(change.before))} → ${escapeHtml(renderValuePreview(change.after))}</div></li>`).join("") || "<li>No expanded nested drift details for the current selection.</li>"}
           </ul>
         </section>
 
@@ -866,6 +1025,66 @@ function renderInlineDetail(resource) {
           <h4>Draft Patch</h4>
           ${advice?.draftPatch ? `<p class="mini">Suggested file: <code>${escapeHtml(advice.draftPatch.filename)}</code></p><pre class="json-block draft-patch">${escapeHtml(advice.draftPatch.patch)}</pre>` : `<p class="mini">No draft patch yet. Upload Terraform source files to enable source-backed patch suggestions.</p>`}
         </section>
+
+        <section class="detail-card">
+          <h4>Copy-Ready Suggestion</h4>
+          <p class="mini">Use this when Terraform is trying to reverse an out-of-band UI change and you want that live change reflected in code.</p>
+          <div class="badge-row">
+            ${renderBadge(copyBadgeKind, reconciliation.copy.label)}
+            ${renderBadge("neutral", reconciliation.copy.format)}
+            ${renderBadge("neutral", `${reconciliation.destination.confidence} confidence`)}
+          </div>
+          <dl class="kv reconcile-kv">
+            <dt>Target file</dt>
+            <dd>${reconciliation.destination.filename ? `<code>${escapeHtml(reconciliation.destination.filename)}</code>` : "Not located"}</dd>
+            <dt>Target block</dt>
+            <dd>${reconciliation.destination.blockLabel ? `<code>${escapeHtml(reconciliation.destination.blockLabel)}</code>` : "Unknown"}</dd>
+            <dt>Line</dt>
+            <dd>${reconciliation.destination.line || "Unknown"}</dd>
+            <dt>Why this target</dt>
+            <dd>${escapeHtml(reconciliation.copy.reason)}</dd>
+          </dl>
+          ${reconciliation.copy.blockers.length ? `
+            <div class="reconcile-blockers">
+              <strong>Why this is not fully automatic</strong>
+              <ul class="field-list">
+                ${reconciliation.copy.blockers.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+              </ul>
+            </div>
+          ` : ""}
+          <div class="copy-actions">
+            <button
+              type="button"
+              class="secondary"
+              data-copy-reconciliation="true"
+              data-resource-id="${escapeHtml(resource.id)}"
+              data-copy-kind="suggestion"
+              ${!reconciliation.copy.text ? "disabled" : ""}
+            >Copy Suggestion</button>
+            <button
+              type="button"
+              class="secondary"
+              data-copy-reconciliation="true"
+              data-resource-id="${escapeHtml(resource.id)}"
+              data-copy-kind="preview"
+              ${!reconciliation.patch.preview ? "disabled" : ""}
+            >Copy Preview</button>
+          </div>
+          <pre class="json-block draft-patch">${escapeHtml(reconciliation.copy.text || reconciliation.patch.snippet || reconciliation.patch.preview)}</pre>
+        </section>
+
+        <section class="detail-card">
+          <h4>Reconciliation Patch Preview</h4>
+          <p class="mini">Context view showing how the selected Terraform block would look after applying the generated attributes.</p>
+          <pre class="json-block draft-patch">${escapeHtml(reconciliation.patch.preview)}</pre>
+        </section>
+
+        <section class="detail-card">
+          <h4>Likely Module Inputs</h4>
+          <ul class="field-list">
+            ${reconciliation.candidateInputs.map((item) => `<li><code>${escapeHtml(item.name)}</code><div class="mini">${escapeHtml(item.reason)}</div></li>`).join("") || "<li>No likely module inputs detected from the uploaded module call.</li>"}
+          </ul>
+        </section>
       </div>
     </div>
     </div>
@@ -895,6 +1114,13 @@ function buildVisibleDiagram(graph, filteredResourceIds, focus) {
   return { nodes, edges, clusters };
 }
 
+function collapseAllDiagramClusters() {
+  const resources = getVisibleResources();
+  const filteredResourceIds = new Set(resources.map((resource) => resource.id));
+  const diagramData = buildVisibleDiagram(state.plan.graph, filteredResourceIds, state.filters.diagramFocus);
+  state.collapsedDiagramClusterIds = new Set(diagramData.clusters.map((cluster) => cluster.id));
+}
+
 function collectImpactNodeIds(edges, selectedNodeId) {
   const impact = new Set([selectedNodeId]);
   for (const edge of edges) {
@@ -910,6 +1136,11 @@ function getVisibleResources() {
   const resources = state.plan?.resources || [];
   const filtered = resources.filter((resource) => {
     if (state.filters.action !== "all" && resource.action !== state.filters.action) return false;
+    if (state.filters.reconcile === "candidate") {
+      if (!resource.reconciliation?.candidate) return false;
+    } else if (state.filters.reconcile !== "all" && resource.changeDriver.classification !== state.filters.reconcile) {
+      return false;
+    }
     if (state.filters.module !== "all" && resource.module !== state.filters.module) return false;
     if (state.filters.provider !== "all" && resource.provider !== state.filters.provider) return false;
     if (state.filters.label !== "all" && !resource.labels.includes(state.filters.label)) return false;
@@ -951,6 +1182,15 @@ function visibleColumnKeys() {
   return COLUMN_CONFIG.filter((column) => state.visibleColumns[column.key]).map((column) => column.key);
 }
 
+function toggleDiagramCluster(clusterId) {
+  if (!clusterId) return;
+  if (state.collapsedDiagramClusterIds.has(clusterId)) {
+    state.collapsedDiagramClusterIds.delete(clusterId);
+    return;
+  }
+  state.collapsedDiagramClusterIds.add(clusterId);
+}
+
 function isReviewed(resourceId) {
   return state.reviewedResourceIds.has(resourceId);
 }
@@ -976,9 +1216,15 @@ function cellHidden(key) {
 function setSelectOptions(select, values, currentValue) {
   const uniqueValues = unique(values);
   select.innerHTML = uniqueValues
-    .map((value) => `<option value="${escapeHtml(value)}">${value === "all" ? "All" : escapeHtml(value)}</option>`)
+    .map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(labelForSelectValue(value))}</option>`)
     .join("");
   select.value = uniqueValues.includes(currentValue) ? currentValue : "all";
+}
+
+function labelForSelectValue(value) {
+  if (value === "all") return "All";
+  if (value === "candidate") return "Keep UI changes only";
+  return value;
 }
 
 function unique(values) {
@@ -997,6 +1243,81 @@ function inferRootFolder(files) {
 
 function renderBadge(kind, label) {
   return `<span class="badge ${kind}">${escapeHtml(label)}</span>`;
+}
+
+function renderReviewSummary(resource) {
+  const selected = getSelectedReconcileFields(resource).length;
+  const resolved = getResolvedFields(resource).length;
+  const reconciliation = buildReconciliationAdvice(resource, state.sourceFiles, getSelectedReconcileFields(resource));
+  return `${selected} selected • ${resolved} resolved • ${reconciliation.copy.label}`;
+}
+
+function getSelectedReconcileFields(resource) {
+  if (!state.reconcileSelectionsByResourceId[resource.id]) {
+    state.reconcileSelectionsByResourceId[resource.id] = resource.fieldMetadata
+      .map((field) => field.field)
+      .filter((field) => isSelectableReconcileField(field))
+      .slice(0, 3);
+  }
+
+  return state.reconcileSelectionsByResourceId[resource.id];
+}
+
+function getResolvedFields(resource) {
+  if (!state.resolvedFieldsByResourceId[resource.id]) {
+    state.resolvedFieldsByResourceId[resource.id] = [];
+  }
+
+  return state.resolvedFieldsByResourceId[resource.id];
+}
+
+function isSelectableReconcileField(field) {
+  return /^[A-Za-z0-9_]+$/.test(field);
+}
+
+function renderReconcileFieldHint(field) {
+  return isSelectableReconcileField(field)
+    ? "Supported by the v1 root-attribute patcher."
+    : "Nested or collection field. Manual review required.";
+}
+
+function renderValuePreview(value) {
+  if (value === undefined) return "(unset)";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return String(value);
+  return JSON.stringify(value);
+}
+
+async function copyReconciliationText(resourceId, copyKind) {
+  const resource = state.plan?.resources?.find((item) => item.id === resourceId);
+  if (!resource) return false;
+  const selectedFields = getSelectedReconcileFields(resource);
+  const reconciliation = buildReconciliationAdvice(resource, state.sourceFiles, selectedFields);
+  const text = copyKind === "preview"
+    ? reconciliation.patch.preview
+    : reconciliation.copy.text || reconciliation.patch.snippet || "";
+
+  if (!text) return false;
+
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (error) {
+    // Fallback below when clipboard access is denied.
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "absolute";
+  textarea.style.left = "-9999px";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  return copied;
 }
 
 function applyTheme() {

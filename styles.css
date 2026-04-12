@@ -215,6 +215,22 @@ h1 {
   color: var(--accent);
 }
 
+.reconcile-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(138, 103, 9, 0.18);
+  border-radius: 16px;
+  background: rgba(245, 235, 191, 0.4);
+}
+
+.reconcile-banner strong {
+  color: var(--warn);
+}
+
 .diagram-layout {
   display: grid;
   grid-template-columns: minmax(0, 1.5fr) minmax(320px, 0.9fr);
@@ -262,9 +278,33 @@ h1 {
   margin-bottom: 12px;
 }
 
+.diagram-cluster.is-collapsed .diagram-cluster-head {
+  margin-bottom: 0;
+}
+
+.diagram-cluster.is-collapsed .diagram-node-list {
+  display: none;
+}
+
 .diagram-cluster-title {
   display: grid;
   gap: 6px;
+}
+
+.diagram-cluster-toggle {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-strong);
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.diagram-cluster-toggle:hover,
+.diagram-cluster-toggle:focus-visible {
+  border-color: rgba(32, 81, 74, 0.35);
+  color: var(--accent);
 }
 
 .provider-badge {
@@ -366,11 +406,16 @@ h1 {
 }
 
 .diagram-inspector {
+  position: sticky;
+  top: 20px;
+  align-self: start;
   border: 1px solid var(--border);
   border-radius: 20px;
   background: var(--panel-strong);
   padding: 16px;
   min-height: 640px;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
 }
 
 .diagram-inspector .inline-detail-shell {
@@ -523,6 +568,11 @@ button.secondary {
   background: transparent;
   color: var(--accent);
   border: 1px solid var(--border);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .status,
@@ -793,6 +843,11 @@ tbody tr.inline-detail-row:hover {
   font-size: 0.86rem;
 }
 
+.review-summary {
+  display: block;
+  margin-top: 6px;
+}
+
 .badge-row {
   display: flex;
   flex-wrap: wrap;
@@ -907,6 +962,77 @@ tbody tr.inline-detail-row:hover {
   font-size: 1rem;
 }
 
+.reconcile-field-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.reconcile-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: rgba(220, 234, 226, 0.12);
+}
+
+.reconcile-field.is-resolved {
+  border-color: rgba(37, 99, 79, 0.35);
+  background: rgba(216, 241, 232, 0.45);
+}
+
+.reconcile-field input {
+  width: auto;
+  margin: 0;
+}
+
+.reconcile-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.reconcile-toggle.resolve {
+  justify-self: end;
+}
+
+.reconcile-field-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.reconcile-kv {
+  margin-top: 14px;
+}
+
+.reconcile-blockers {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(138, 103, 9, 0.2);
+  border-radius: 14px;
+  background: rgba(245, 235, 191, 0.26);
+}
+
+.reconcile-blockers strong {
+  display: block;
+  margin-bottom: 8px;
+  color: var(--warn);
+}
+
+.copy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 14px 0 12px;
+}
+
 .draft-patch {
   max-height: 260px;
 }
@@ -1018,6 +1144,10 @@ tbody tr.inline-detail-row:hover {
   background: rgba(140, 208, 188, 0.06);
 }
 
+:root[data-theme="dark"] .diagram-cluster-toggle {
+  background: rgba(22, 32, 31, 0.96);
+}
+
 :root[data-theme="dark"] .json-block {
   background: #0f1515;
 }
@@ -1039,6 +1169,13 @@ tbody tr.inline-detail-row:hover {
 
   .diagram-layout {
     grid-template-columns: 1fr;
+  }
+
+  .diagram-inspector {
+    position: static;
+    top: auto;
+    max-height: none;
+    overflow: visible;
   }
 
   .reviewed-summary {

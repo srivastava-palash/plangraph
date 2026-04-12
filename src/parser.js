@@ -32,7 +32,8 @@ export function normalizePlan(rawPlan, options = {}) {
     policyConfig,
   };
 
-  const resources = rawPlan.resource_changes.map((resource, index) =>
+  const actionableChanges = rawPlan.resource_changes.filter((resource) => isActionableChange(resource.change?.actions || []));
+  const resources = actionableChanges.map((resource, index) =>
     normalizeResource(resource, index, schemaIndex, policyContext)
   );
 
@@ -179,6 +180,7 @@ function normalizeResource(resource, index, schemaIndex, policyContext) {
   normalized.policyChecks = buildPolicyChecks(normalized, before, after, policyContext);
   normalized.operationalContext = applyOperationalAnnotations(normalized, policyContext);
   normalized.changeDriver = inferChangeDriver(normalized, before, after);
+  normalized.reconciliation = inferReconciliationSignals(normalized, before, after);
   normalized.reviewDecision = buildReviewDecision(normalized);
   return normalized;
 }
@@ -199,6 +201,7 @@ function buildSummary(resources) {
     if (resource.costInsights.estimatedChange !== "none") summary.estimatedCostChanges += 1;
     summary.policyIssues += resource.policyChecks.filter((check) => check.severity !== "info").length;
     if (resource.changeDriver.classification === "drift-likely") summary.driftLikely += 1;
+    if (resource.reconciliation?.candidate) summary.reconcileCandidates += 1;
     summary.decisionCounts[resource.reviewDecision.decision] += 1;
 
     modules.add(resource.module);
@@ -300,10 +303,15 @@ function buildGraph(resources) {
 }
 
 function classifyAction(actions) {
+  if (actions.includes("no-op")) return "no-op";
   if (actions.includes("create") && actions.includes("delete")) return "replace";
   if (actions.includes("create")) return "create";
   if (actions.includes("delete")) return "delete";
   return "update";
+}
+
+function isActionableChange(actions) {
+  return classifyAction(actions) !== "no-op";
 }
 
 function simplifyProvider(providerName) {
@@ -971,6 +979,30 @@ function inferChangeDriver(resource, before, after) {
   };
 }
 
+function inferReconciliationSignals(resource, before, after) {
+  const candidateFields = Array.from(new Set(
+    resource.changedFields
+      .map((field) => field.split(".")[0])
+      .filter(Boolean)
+      .filter((field) => valueLooksUiAdded(getValueAtPath(before, field), getValueAtPath(after, field)))
+  ));
+  const reasons = [];
+
+  if (candidateFields.length > 0) {
+    reasons.push(`Terraform plan is trying to remove or overwrite ${candidateFields.join(", ")} that now exist in live infrastructure.`);
+  }
+
+  if (resource.changeDriver.classification === "drift-likely") {
+    reasons.push("Change shape looks drift-like, so the live state likely diverged outside Terraform code.");
+  }
+
+  return {
+    candidate: candidateFields.length > 0 || resource.changeDriver.classification === "drift-likely",
+    candidateFields,
+    reasons,
+  };
+}
+
 function buildReviewDecision(resource) {
   const hasHighPolicyIssue = resource.policyChecks.some((check) => check.severity === "high");
   const hasMediumPolicyIssue = resource.policyChecks.some((check) => check.severity === "medium");
@@ -1035,6 +1067,25 @@ function isPublicIngressChange(before, after) {
 function getValueAtPath(value, path) {
   if (!path || path === "(root)") return value;
   return path.split(".").reduce((current, segment) => current?.[segment], value);
+}
+
+function valueLooksUiAdded(before, after) {
+  return isAbsentLike(before) && isMeaningfulValue(after);
+}
+
+function isAbsentLike(value) {
+  if (value === null || value === undefined) return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value).length === 0;
+  return false;
+}
+
+function isMeaningfulValue(value) {
+  if (value === null || value === undefined) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value).length > 0;
+  if (typeof value === "string") return value.length > 0;
+  return true;
 }
 
 function excerptValue(value) {
