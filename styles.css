@@ -160,6 +160,7 @@ h1 {
 .layout {
   display: grid;
   grid-template-columns: 1.2fr 1.2fr 1fr;
+  align-items: start;
   gap: 18px;
   min-width: 0;
 }
@@ -175,11 +176,23 @@ h1 {
   grid-column: span 3;
 }
 
+.summary-panel {
+  grid-column: span 3;
+}
+
+.controls-panel {
+  grid-column: span 2;
+}
+
+.export-panel {
+  grid-column: span 1;
+}
+
 .section-head {
   display: flex;
   justify-content: space-between;
   gap: 18px;
-  align-items: baseline;
+  align-items: flex-start;
   margin-bottom: 16px;
   min-width: 0;
   flex-wrap: wrap;
@@ -197,6 +210,58 @@ h1 {
   gap: 12px;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.review-toolbar {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.summary-panel .section-head,
+.controls-panel .section-head,
+.export-panel .section-head {
+  margin-bottom: 18px;
+}
+
+.controls-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.review-progress {
+  display: grid;
+  gap: 8px;
+  min-width: min(420px, 100%);
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: rgba(220, 234, 226, 0.28);
+}
+
+.review-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.review-progress-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(32, 81, 74, 0.1);
+  overflow: hidden;
+}
+
+.review-progress-bar {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--create) 75%, white));
+  transition: width 160ms ease;
 }
 
 .privacy-banner {
@@ -552,6 +617,47 @@ textarea {
 
 .export-actions {
   margin-top: 0;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.export-panel {
+  align-self: start;
+}
+
+.export-preview {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: rgba(220, 234, 226, 0.12);
+}
+
+.export-preview-grid {
+  display: grid;
+  gap: 10px;
+}
+
+.summary-panel .summary-grid {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+
+.export-preview-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel-strong);
+}
+
+.export-preview-card strong {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.export-badges {
+  align-items: flex-start;
 }
 
 button {
@@ -582,6 +688,14 @@ button:disabled {
 
 .status {
   color: var(--muted);
+}
+
+.restore-note {
+  margin: 12px 0 0;
+  color: var(--accent);
+  background: rgba(220, 234, 226, 0.38);
+  border-radius: 14px;
+  padding: 10px 12px;
 }
 
 .error {
@@ -750,6 +864,61 @@ tbody tr.inline-detail-row,
 tbody tr.inline-detail-row:hover {
   background: rgba(32, 81, 74, 0.03);
   cursor: default;
+}
+
+.group-row,
+.group-row:hover {
+  background: rgba(32, 81, 74, 0.06);
+  cursor: default;
+}
+
+.group-row.group-approved,
+.group-row.group-approved:hover {
+  background: rgba(216, 241, 232, 0.7);
+}
+
+.group-row.group-skipped,
+.group-row.group-skipped:hover {
+  background: rgba(245, 235, 191, 0.45);
+}
+
+.group-cell {
+  padding: 0;
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+}
+
+.group-note-wrap {
+  padding: 0 16px 14px;
+}
+
+.group-note-field textarea {
+  min-height: 88px;
+}
+
+.group-meta {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.group-toggle,
+.group-action {
+  position: static;
+  padding: 8px 12px;
+}
+
+.group-action.is-active {
+  border-color: rgba(32, 81, 74, 0.45);
+  background: rgba(220, 234, 226, 0.42);
+  color: var(--accent);
 }
 
 .address-cell code {
@@ -1152,12 +1321,19 @@ tbody tr.inline-detail-row:hover {
   background: #0f1515;
 }
 
+:root[data-theme="dark"] .review-progress {
+  background: rgba(80, 132, 118, 0.16);
+}
+
 @media (max-width: 1100px) {
   .layout {
     grid-template-columns: 1fr;
   }
 
   .import-panel,
+  .summary-panel,
+  .controls-panel,
+  .export-panel,
   .table-panel,
   .details-panel {
     grid-column: span 1;
@@ -1185,5 +1361,11 @@ tbody tr.inline-detail-row:hover {
 
   .column-resizer {
     display: none;
+  }
+
+  .group-head,
+  .review-progress-top {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

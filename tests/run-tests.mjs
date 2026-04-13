@@ -3,6 +3,16 @@ import assert from "node:assert/strict";
 import { normalizePlan, parseAndNormalizePlan, parsePolicyConfig } from "../src/parser.js";
 import { buildChangeAdvice } from "../src/change-advisor.js";
 import { buildReconciliationAdvice } from "../src/reconciliation.js";
+import {
+  applyGroupDecision,
+  buildGuidedReviewExport,
+  buildGuidedReviewJson,
+  buildReviewStorageKey,
+  getEffectiveReviewedResourceIds,
+  groupResources,
+  reviewSnapshotMatchesPlan,
+  createReviewSnapshot,
+} from "../src/guided-review.js";
 
 const tests = [
   {
@@ -449,6 +459,249 @@ rules:
 
       assert.equal(appCluster.size, 2);
       assert.equal(dbCluster.size, 1);
+    },
+  },
+  {
+    name: "groups resources by module resource type and provider",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "module.network.aws_security_group.app",
+            module_address: "module.network",
+            type: "aws_security_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { name: "app" } },
+          },
+          {
+            address: "module.compute.aws_instance.web",
+            module_address: "module.compute",
+            type: "aws_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["update"], before: { instance_type: "t3.small" }, after: { instance_type: "t3.medium" } },
+          },
+          {
+            address: "azurerm_resource_group.rg",
+            type: "azurerm_resource_group",
+            provider_name: "registry.terraform.io/hashicorp/azurerm",
+            change: { actions: ["create"], before: null, after: { name: "rg-app" } },
+          },
+        ],
+      });
+
+      assert.deepEqual(groupResources(plan.resources, "module").map((group) => group.label), ["module.compute", "module.network", "root"]);
+      assert.deepEqual(groupResources(plan.resources, "resourceType").map((group) => group.label), ["aws_instance", "aws_security_group", "azurerm_resource_group"]);
+      assert.deepEqual(groupResources(plan.resources, "provider").map((group) => group.label), ["aws", "azurerm"]);
+    },
+  },
+  {
+    name: "summarizes grouped risk and action counts accurately",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "module.compute.aws_autoscaling_group.api",
+            module_address: "module.compute",
+            type: "aws_autoscaling_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["update"], before: { desired_capacity: 2 }, after: { desired_capacity: 4 } },
+          },
+          {
+            address: "module.compute.aws_security_group.open",
+            module_address: "module.compute",
+            type: "aws_security_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["update"], before: { ingress: [{ cidr_blocks: ["10.0.0.0/8"] }] }, after: { ingress: [{ cidr_blocks: ["0.0.0.0/0"] }] } },
+          },
+          {
+            address: "module.compute.aws_iam_role.app",
+            module_address: "module.compute",
+            type: "aws_iam_role",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { name: "app-role" } },
+          },
+        ],
+      });
+
+      const group = groupResources(plan.resources, "module")[0];
+      assert.equal(group.summary.resourceCount, 3);
+      assert.equal(group.summary.actions.create, 1);
+      assert.equal(group.summary.actions.update, 2);
+      assert.equal(group.summary.risk.high, 1);
+      assert.equal(group.summary.risk.high + group.summary.risk.medium + group.summary.risk.low, 3);
+      assert.ok(group.summary.risk.medium >= 1);
+    },
+  },
+  {
+    name: "builds stable review storage keys and validates plan snapshots",
+    run() {
+      const planA = normalizePlan({
+        resource_changes: [
+          {
+            address: "aws_instance.web",
+            type: "aws_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { instance_type: "t3.micro" } },
+          },
+        ],
+      }, { filename: "plan-a.json" });
+      const planB = normalizePlan({
+        resource_changes: [
+          {
+            address: "aws_instance.api",
+            type: "aws_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { instance_type: "t3.micro" } },
+          },
+        ],
+      }, { filename: "plan-b.json" });
+
+      assert.equal(buildReviewStorageKey(planA), buildReviewStorageKey(planA));
+      assert.notEqual(buildReviewStorageKey(planA), buildReviewStorageKey(planB));
+
+      const snapshot = createReviewSnapshot(planA, ["aws_instance.web"], { "module:root": "approved" }, { "module:root": "already reviewed" });
+      assert.deepEqual(snapshot.reviewedResourceAddresses, ["aws_instance.web"]);
+      assert.equal(snapshot.groupNotes["module:root"], "already reviewed");
+      assert.equal(reviewSnapshotMatchesPlan(snapshot, planA), true);
+      assert.equal(reviewSnapshotMatchesPlan(snapshot, planB), false);
+    },
+  },
+  {
+    name: "formats guided review export markdown",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "module.network.aws_vpc.main",
+            module_address: "module.network",
+            type: "aws_vpc",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { cidr_block: "10.0.0.0/16" } },
+          },
+          {
+            address: "module.compute.aws_autoscaling_group.api",
+            module_address: "module.compute",
+            type: "aws_autoscaling_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["update"], before: { desired_capacity: 2 }, after: { desired_capacity: 4 } },
+          },
+        ],
+      }, { filename: "plan.json" });
+
+      const groups = groupResources(plan.resources, "module");
+      const markdown = buildGuidedReviewExport(plan, groups, {
+        "module:module.network": "approved",
+        "module:module.compute": "skipped",
+      }, {
+        "module:module.compute": "needs service-owner follow-up",
+      });
+
+      assert.match(markdown, /## Terraform Plan Review — plan\.json/);
+      assert.match(markdown, /### Approved/);
+      assert.match(markdown, /`module\.network`/);
+      assert.match(markdown, /### Skipped \(needs follow-up\)/);
+      assert.match(markdown, /`module\.compute`/);
+      assert.match(markdown, /needs service-owner follow-up/);
+    },
+  },
+  {
+    name: "formats guided review export json with decisions notes and progress",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "module.network.aws_vpc.main",
+            module_address: "module.network",
+            type: "aws_vpc",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { cidr_block: "10.0.0.0/16" } },
+          },
+          {
+            address: "module.compute.aws_autoscaling_group.api",
+            module_address: "module.compute",
+            type: "aws_autoscaling_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["update"], before: { desired_capacity: 2 }, after: { desired_capacity: 4 } },
+          },
+        ],
+      }, { filename: "plan.json" });
+
+      const groups = groupResources(plan.resources, "module");
+      const exported = buildGuidedReviewJson(plan, groups, {
+        "module:module.network": "approved",
+        "module:module.compute": "skipped",
+      }, {
+        "module:module.compute": "waiting on capacity sign-off",
+      }, "module");
+
+      assert.equal(exported.groupBy, "module");
+      assert.deepEqual(exported.progress, { approved: 1, skipped: 1, unreviewed: 0, total: 2 });
+      assert.equal(exported.groups.length, 2);
+      assert.equal(exported.groups.find((group) => group.id === "module:module.compute").note, "waiting on capacity sign-off");
+      assert.deepEqual(exported.groups.find((group) => group.id === "module:module.network").resourceAddresses, ["module.network.aws_vpc.main"]);
+    },
+  },
+  {
+    name: "group approval makes all group resources effectively reviewed",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "module.compute.aws_instance.web",
+            module_address: "module.compute",
+            type: "aws_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { instance_type: "t3.micro" } },
+          },
+          {
+            address: "module.compute.aws_security_group.app",
+            module_address: "module.compute",
+            type: "aws_security_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { name: "app" } },
+          },
+        ],
+      });
+
+      const groups = groupResources(plan.resources, "module");
+      const decisions = applyGroupDecision({}, groups[0].id, "approved");
+      const effective = getEffectiveReviewedResourceIds([], groups, decisions);
+
+      assert.equal(effective.size, 2);
+      assert.ok(effective.has(plan.resources[0].address));
+      assert.ok(effective.has(plan.resources[1].address));
+    },
+  },
+  {
+    name: "clearing group approval does not reset individually reviewed resources",
+    run() {
+      const plan = normalizePlan({
+        resource_changes: [
+          {
+            address: "module.compute.aws_instance.web",
+            module_address: "module.compute",
+            type: "aws_instance",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { instance_type: "t3.micro" } },
+          },
+          {
+            address: "module.compute.aws_security_group.app",
+            module_address: "module.compute",
+            type: "aws_security_group",
+            provider_name: "registry.terraform.io/hashicorp/aws",
+            change: { actions: ["create"], before: null, after: { name: "app" } },
+          },
+        ],
+      });
+
+      const groups = groupResources(plan.resources, "module");
+      let decisions = applyGroupDecision({}, groups[0].id, "approved");
+      decisions = applyGroupDecision(decisions, groups[0].id, "approved");
+      const effective = getEffectiveReviewedResourceIds([plan.resources[0].address], groups, decisions);
+
+      assert.equal(effective.size, 1);
+      assert.ok(effective.has(plan.resources[0].address));
+      assert.equal(effective.has(plan.resources[1].address), false);
     },
   },
   {

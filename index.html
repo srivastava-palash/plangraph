@@ -65,6 +65,7 @@
             <button id="parse-json">Parse JSON</button>
             <span id="status" class="status">No plan loaded.</span>
           </div>
+          <p class="restore-note" id="review-restore-note" hidden></p>
           <div class="reconcile-banner">
             <strong>Drift Reconciliation</strong>
             <span>Upload Terraform source files to preview code edits that accept selected UI-made changes into Terraform instead of letting apply overwrite them.</span>
@@ -75,7 +76,7 @@
           <p class="error" id="error-message" hidden></p>
         </section>
 
-        <section class="panel">
+        <section class="panel summary-panel">
           <div class="section-head">
             <h2>Plan Summary</h2>
             <p id="summary-subtitle">Load a plan to populate review metrics.</p>
@@ -83,10 +84,14 @@
           <div id="summary-cards" class="summary-grid empty-state"></div>
         </section>
 
-        <section class="panel">
+        <section class="panel controls-panel">
           <div class="section-head">
             <h2>Review Controls</h2>
-            <p>Reduce noise by resource, module, provider, action, or derived label.</p>
+            <div class="review-toolbar">
+              <p>Reduce noise by resource, module, provider, action, or derived label.</p>
+              <button id="review-mode-toggle" class="secondary" type="button" aria-pressed="false">Review Mode</button>
+              <button id="export-summary" class="secondary" type="button" hidden>Export Summary</button>
+            </div>
           </div>
           <div class="filters">
             <label>
@@ -129,7 +134,22 @@
             </label>
             <label>
               <span>Decision</span>
-              <select id="decision-filter"></select>
+              <select id="decision-filter">
+                <option value="all">All</option>
+                <option value="blocked">Blocked</option>
+                <option value="manual-review">Manual review</option>
+                <option value="auto-apply">Auto apply</option>
+                <option value="skipped">Skipped</option>
+              </select>
+            </label>
+            <label>
+              <span>Group By</span>
+              <select id="group-by-filter">
+                <option value="none">None</option>
+                <option value="module">Module</option>
+                <option value="resourceType">Resource Type</option>
+                <option value="provider">Provider</option>
+              </select>
             </label>
             <label>
               <span>Sort</span>
@@ -155,7 +175,7 @@
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel export-panel">
           <div class="section-head">
             <h2>Review Export</h2>
             <p>Generate a compact artifact for pull requests, approvals, and pipeline archives.</p>
@@ -165,12 +185,22 @@
             <button id="export-json" class="secondary">Export Review JSON</button>
             <span id="export-status" class="status">Load a plan to enable export.</span>
           </div>
+          <div id="export-preview" class="export-preview empty-state">Load a plan to preview what the export will include.</div>
         </section>
 
         <section class="panel table-panel">
           <div class="section-head">
             <h2>Resource Changes</h2>
             <div class="table-controls">
+              <div id="review-progress" class="review-progress" hidden>
+                <div class="review-progress-top">
+                  <strong id="review-progress-text">0 / 0 groups reviewed</strong>
+                  <button id="next-unreviewed" class="secondary" type="button">Next Unreviewed</button>
+                </div>
+                <div class="review-progress-track">
+                  <div id="review-progress-bar" class="review-progress-bar"></div>
+                </div>
+              </div>
               <details class="column-picker">
                 <summary>Visible Columns</summary>
                 <div id="column-toggle-list" class="column-toggle-list"></div>
