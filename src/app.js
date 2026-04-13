@@ -1,7 +1,18 @@
-import { parseAndNormalizePlan, parseProviderSchema } from "./parser.js";
+import { parseAndNormalizePlan, parsePolicyConfig, parseProviderSchema } from "./parser.js";
 import { SAMPLE_PLAN } from "./sample-plan.js";
 import { SAMPLE_PROVIDER_SCHEMA } from "./sample-schema.js";
 import { buildChangeAdvice } from "./change-advisor.js";
+import { buildReconciliationAdvice } from "./reconciliation.js";
+import {
+  applyGroupDecision,
+  buildGuidedReviewExport,
+  buildGuidedReviewJson,
+  buildReviewStorageKey,
+  createReviewSnapshot,
+  getEffectiveReviewedResourceIds,
+  groupResources,
+  reviewSnapshotMatchesPlan,
+} from "./guided-review.js";
 
 const COLUMN_CONFIG = [
   { key: "address", label: "Address", minWidth: 280, defaultVisible: true },
@@ -18,10 +29,21 @@ const state = {
   plan: null,
   providerSchema: null,
   providerSchemaFilename: null,
+  policyConfig: null,
+  policyConfigFilename: null,
   sourceFiles: [],
   adviceByResourceId: {},
+  reconcileSelectionsByResourceId: {},
+  resolvedFieldsByResourceId: {},
+  reviewedResourceAddresses: new Set(),
+  groupDecisions: {},
+  groupNotes: {},
+  collapsedDiagramClusterIds: new Set(),
+  collapsedGroupIds: new Set(),
   theme: readStoredTheme(),
   view: "table",
+  reviewMode: false,
+  restoredReviewState: false,
   selectedResourceId: null,
   selectedDiagramNodeId: null,
   columnWidths: Object.fromEntries(COLUMN_CONFIG.map((column) => [column.key, column.minWidth])),
@@ -29,10 +51,12 @@ const state = {
   filters: {
     search: "",
     action: "all",
+    reconcile: "candidate",
     module: "all",
     provider: "all",
     label: "all",
     decision: "all",
+    groupBy: "none",
     sort: "risk",
     diagramFocus: "all",
   },
@@ -41,6 +65,7 @@ const state = {
 const elements = {
   fileInput: document.querySelector("#file-input"),
   schemaInput: document.querySelector("#schema-input"),
+  policyInput: document.querySelector("#policy-input"),
   sourceInput: document.querySelector("#source-input"),
   jsonInput: document.querySelector("#json-input"),
   parseButton: document.querySelector("#parse-json"),
@@ -48,8 +73,10 @@ const elements = {
   themeToggle: document.querySelector("#theme-toggle"),
   status: document.querySelector("#status"),
   schemaStatus: document.querySelector("#schema-status"),
+  policyStatus: document.querySelector("#policy-status"),
   sourceStatus: document.querySelector("#source-status"),
   errorMessage: document.querySelector("#error-message"),
+  reviewRestoreNote: document.querySelector("#review-restore-note"),
   exportStatus: document.querySelector("#export-status"),
   summaryCards: document.querySelector("#summary-cards"),
   summarySubtitle: document.querySelector("#summary-subtitle"),
@@ -63,19 +90,30 @@ const elements = {
   diagramPanel: document.querySelector(".diagram-panel"),
   diagramCanvas: document.querySelector("#diagram-canvas"),
   diagramInspector: document.querySelector("#diagram-inspector"),
+  diagramCollapseAll: document.querySelector("#diagram-collapse-all"),
+  diagramExpandAll: document.querySelector("#diagram-expand-all"),
   filters: {
     view: document.querySelector("#view-select"),
     search: document.querySelector("#search-input"),
     action: document.querySelector("#action-filter"),
+    reconcile: document.querySelector("#reconcile-filter"),
     module: document.querySelector("#module-filter"),
     provider: document.querySelector("#provider-filter"),
     label: document.querySelector("#label-filter"),
     decision: document.querySelector("#decision-filter"),
+    groupBy: document.querySelector("#group-by-filter"),
     sort: document.querySelector("#sort-select"),
     diagramFocus: document.querySelector("#diagram-focus"),
   },
+  reviewModeToggle: document.querySelector("#review-mode-toggle"),
+  reviewProgress: document.querySelector("#review-progress"),
+  reviewProgressText: document.querySelector("#review-progress-text"),
+  reviewProgressBar: document.querySelector("#review-progress-bar"),
+  nextUnreviewed: document.querySelector("#next-unreviewed"),
+  exportSummary: document.querySelector("#export-summary"),
   exportMarkdown: document.querySelector("#export-markdown"),
   exportJson: document.querySelector("#export-json"),
+  exportPreview: document.querySelector("#export-preview"),
 };
 
 bindEvents();
@@ -99,6 +137,13 @@ function bindEvents() {
     if (!file) return;
     const text = await file.text();
     loadSchema(text, file.name);
+  });
+
+  elements.policyInput.addEventListener("change", async (event) => {
+    const [file] = event.target.files || [];
+    if (!file) return;
+    const text = await file.text();
+    loadPolicyConfig(text, file.name);
   });
 
   elements.sourceInput.addEventListener("change", async (event) => {
@@ -126,6 +171,32 @@ function bindEvents() {
     applyTheme();
   });
 
+  elements.reviewModeToggle.addEventListener("click", () => {
+    state.reviewMode = !state.reviewMode;
+    if (state.reviewMode && state.filters.groupBy === "none") {
+      state.filters.groupBy = "module";
+    }
+    render();
+  });
+
+  elements.nextUnreviewed.addEventListener("click", () => {
+    focusNextUnreviewedGroup();
+  });
+
+  elements.exportSummary.addEventListener("click", async () => {
+    if (!state.plan) {
+      setError("Load a plan before exporting a review summary.");
+      return;
+    }
+    const groups = getVisibleGroups();
+    const content = buildGuidedReviewExport(state.plan, groups, state.groupDecisions, state.groupNotes);
+    const copied = await copyText(content);
+    clearError();
+    elements.exportStatus.textContent = copied
+      ? "Copied guided review summary to the clipboard."
+      : "Prepared guided review summary for manual copy.";
+  });
+
   elements.exportMarkdown.addEventListener("click", () => {
     if (!state.plan) {
       setError("Load a plan before exporting review artifacts.");
@@ -151,6 +222,11 @@ function bindEvents() {
     elements.jsonInput.value = sample;
     state.providerSchema = SAMPLE_PROVIDER_SCHEMA;
     state.providerSchemaFilename = "sample-provider-schema.json";
+    state.policyConfig = null;
+    state.policyConfigFilename = null;
+    state.reconcileSelectionsByResourceId = {};
+    state.resolvedFieldsByResourceId = {};
+    elements.policyStatus.textContent = "No policy config loaded. Built-in policy heuristics stay active.";
     state.sourceFiles = [
       {
         filename: "network.tf",
@@ -169,6 +245,18 @@ function bindEvents() {
     loadPlan(sample, "sample-plan.json");
   });
 
+  elements.diagramCollapseAll.addEventListener("click", () => {
+    if (!state.plan) return;
+    collapseAllDiagramClusters();
+    renderDiagram();
+  });
+
+  elements.diagramExpandAll.addEventListener("click", () => {
+    if (!state.plan) return;
+    state.collapsedDiagramClusterIds.clear();
+    renderDiagram();
+  });
+
   elements.filters.search.addEventListener("input", (event) => {
     state.filters.search = event.target.value.trim().toLowerCase();
     render();
@@ -180,6 +268,9 @@ function bindEvents() {
       if (key === "view") {
         state.view = event.target.value;
       } else {
+        if (key === "groupBy" && state.filters.groupBy !== event.target.value) {
+          state.collapsedGroupIds = new Set();
+        }
         state.filters[key] = event.target.value;
       }
       render();
@@ -287,12 +378,22 @@ function loadPlan(jsonText, filename) {
       filename,
       providerSchema: state.providerSchema,
       schemaFilename: state.providerSchemaFilename,
+      policyConfig: state.policyConfig,
+      policyFilename: state.policyConfigFilename,
     });
     clearError();
     state.plan = plan;
+    state.reconcileSelectionsByResourceId = {};
+    state.resolvedFieldsByResourceId = {};
+    state.reviewedResourceAddresses = new Set();
+    state.groupDecisions = {};
+    state.groupNotes = {};
+    state.collapsedGroupIds = new Set();
+    state.restoredReviewState = false;
     state.selectedResourceId = null;
     state.selectedDiagramNodeId = plan.graph.nodes[0]?.id || null;
     state.adviceByResourceId = buildChangeAdvice(plan, state.sourceFiles);
+    restoreReviewState(plan);
     elements.status.textContent = `Loaded ${plan.summary.totalResources} resource changes from ${filename}.`;
     elements.exportStatus.textContent = "Review export is ready for this plan.";
     render();
@@ -322,10 +423,69 @@ function loadSchema(jsonText, filename) {
   }
 }
 
+function loadPolicyConfig(text, filename) {
+  if (!text.trim()) {
+    setError("Upload a policy config before parsing.");
+    return;
+  }
+
+  try {
+    state.policyConfig = parsePolicyConfig(text, filename);
+    state.policyConfigFilename = filename;
+    clearError();
+    const ruleCount = state.policyConfig.rules.length;
+    elements.policyStatus.textContent = `Loaded policy config from ${filename} with ${ruleCount} rule${ruleCount === 1 ? "" : "s"}.`;
+    if (elements.jsonInput.value.trim()) {
+      loadPlan(elements.jsonInput.value, state.plan?.metadata.filename || "pasted-plan.json");
+    } else {
+      render();
+    }
+  } catch (error) {
+    setError(error.message);
+  }
+}
+
 function render() {
   renderSummary();
   renderFilters();
+  renderExportPreview();
   renderView();
+}
+
+function renderExportPreview() {
+  if (!state.plan) {
+    elements.exportPreview.className = "export-preview empty-state";
+    elements.exportPreview.textContent = "Load a plan to preview what the export will include.";
+    return;
+  }
+
+  const groups = getAllGroups();
+  const approvedGroups = groups.filter((group) => state.groupDecisions[group.id] === "approved").length;
+  const skippedGroups = groups.filter((group) => state.groupDecisions[group.id] === "skipped").length;
+  const unreviewedGroups = groups.filter((group) => !state.groupDecisions[group.id]).length;
+  const blocked = state.plan.summary.decisionCounts.blocked;
+  const manual = state.plan.summary.decisionCounts["manual-review"];
+
+  elements.exportPreview.className = "export-preview";
+  elements.exportPreview.innerHTML = `
+    <div class="export-preview-grid">
+      <article class="export-preview-card">
+        <strong>Markdown</strong>
+        <p class="mini">Gate summary, top risks, blocked changes, manual-review changes, and module-input traces.</p>
+      </article>
+      <article class="export-preview-card">
+        <strong>JSON</strong>
+        <p class="mini">Normalized summary, per-resource review data, and guided-review group state.</p>
+      </article>
+    </div>
+    <div class="badge-row export-badges">
+      ${renderBadge("high", `${blocked} blocked`)}
+      ${renderBadge("warn", `${manual} manual review`)}
+      ${state.reviewMode ? renderBadge("neutral", `${approvedGroups} approved groups`) : ""}
+      ${state.reviewMode ? renderBadge("warn", `${skippedGroups} skipped groups`) : ""}
+      ${state.reviewMode ? renderBadge("neutral", `${unreviewedGroups} unreviewed groups`) : ""}
+    </div>
+  `;
 }
 
 function renderSummary() {
@@ -342,6 +502,7 @@ function renderSummary() {
     metadata.terraformVersion ? `Terraform ${metadata.terraformVersion}` : null,
     metadata.workspace ? `Workspace ${metadata.workspace}` : null,
     metadata.schemaFilename ? `Schema ${metadata.schemaFilename}` : null,
+    metadata.policyFilename ? `Policy ${metadata.policyFilename}` : null,
   ]
     .filter(Boolean)
     .join(" • ");
@@ -358,6 +519,7 @@ function renderSummary() {
     ["High Risk", summary.highRisk],
     ["Cost Signals", summary.estimatedCostChanges],
     ["Policy Issues", summary.policyIssues],
+    ["Keep UI Changes", summary.reconcileCandidates],
     ["Drift Likely", summary.driftLikely],
     ["Foundational", summary.foundationalResources],
     ["Modules", summary.modulesAffected],
@@ -379,15 +541,19 @@ function renderSummary() {
 function renderFilters() {
   const resources = state.plan?.resources || [];
   setSelectOptions(elements.filters.action, ["all", "create", "update", "delete", "replace"], state.filters.action);
+  setSelectOptions(elements.filters.reconcile, ["candidate", "all", "drift-likely", "review-needed", "config-driven", "unknown"], state.filters.reconcile);
   setSelectOptions(elements.filters.module, ["all", ...unique(resources.map((resource) => resource.module))], state.filters.module);
   setSelectOptions(elements.filters.provider, ["all", ...unique(resources.map((resource) => resource.provider))], state.filters.provider);
   setSelectOptions(elements.filters.label, ["all", ...unique(resources.flatMap((resource) => resource.labels))], state.filters.label);
-  setSelectOptions(elements.filters.decision, ["all", "blocked", "manual-review", "auto-apply"], state.filters.decision);
+  setSelectOptions(elements.filters.decision, ["all", "blocked", "manual-review", "auto-apply", "skipped"], state.filters.decision);
+  setSelectOptions(elements.filters.groupBy, ["none", "module", "resourceType", "provider"], state.filters.groupBy);
   elements.filters.view.value = state.view;
   elements.filters.diagramFocus.value = state.filters.diagramFocus;
 }
 
 function renderView() {
+  renderReviewMode();
+  renderRestoreNotice();
   const isDiagram = state.view === "diagram";
   elements.tablePanel.hidden = isDiagram;
   elements.diagramPanel.hidden = !isDiagram;
@@ -399,9 +565,34 @@ function renderView() {
   }
 }
 
+function renderRestoreNotice() {
+  elements.reviewRestoreNote.hidden = !state.restoredReviewState;
+  elements.reviewRestoreNote.textContent = state.restoredReviewState
+    ? "Restored saved review state for this plan."
+    : "";
+}
+
+function renderReviewMode() {
+  const groups = getVisibleGroups();
+  const decidedGroups = groups.filter((group) => state.groupDecisions[group.id]).length;
+  const progress = groups.length > 0 ? Math.round((decidedGroups / groups.length) * 100) : 0;
+
+  elements.reviewModeToggle.setAttribute("aria-pressed", String(state.reviewMode));
+  elements.reviewModeToggle.textContent = state.reviewMode ? "Exit Review Mode" : "Review Mode";
+  elements.reviewProgress.hidden = !state.reviewMode || state.view !== "table";
+  elements.exportSummary.hidden = !state.reviewMode;
+
+  if (!state.reviewMode || state.view !== "table") return;
+
+  elements.reviewProgressText.textContent = `${decidedGroups} / ${groups.length} groups reviewed`;
+  elements.reviewProgressBar.style.width = `${progress}%`;
+  elements.nextUnreviewed.disabled = groups.every((group) => state.groupDecisions[group.id]);
+}
+
 function renderRows() {
   const resources = getVisibleResources();
   const visibleKeys = visibleColumnKeys();
+  const reviewedCount = resources.filter((resource) => isReviewed(resource.id)).length;
 
   if (!state.plan) {
     elements.tableSubtitle.textContent = "No resources loaded.";
@@ -409,62 +600,246 @@ function renderRows() {
     return;
   }
 
-  elements.tableSubtitle.textContent = `${resources.length} of ${state.plan.resources.length} resources shown.`;
+  elements.tableSubtitle.textContent = `${resources.length} of ${state.plan.resources.length} resources shown • ${reviewedCount} reviewed.`;
 
   if (resources.length === 0) {
     elements.rows.innerHTML = `<tr><td colspan="${visibleKeys.length}" class="table-empty">No resources match the current filters.</td></tr>`;
     return;
   }
 
-  elements.rows.innerHTML = resources
-    .map((resource) => {
-      const summaryRow = `
-        <tr data-resource-id="${resource.id}" class="${resource.id === state.selectedResourceId ? "selected" : ""} risk-${resource.risk.level}">
-          <td class="address-cell ${cellHidden("address")}">
-            <code>${escapeHtml(resource.address)}</code>
-            <span class="mini">${escapeHtml(resource.resourceType)}</span>
-          </td>
-          <td class="${cellHidden("action")}">${renderBadge(resource.action, resource.action)}</td>
-          <td class="${cellHidden("module")}">${escapeHtml(resource.module)}</td>
-          <td class="${cellHidden("provider")}">${escapeHtml(resource.provider)}</td>
-          <td class="${cellHidden("changes")}">
-            <div>${resource.changedFieldCount} field${resource.changedFieldCount === 1 ? "" : "s"}</div>
-            <span class="mini">${escapeHtml(resource.changedFields.slice(0, 2).join(", ") || "Structural change")}</span>
-          </td>
-          <td class="${cellHidden("risk")}">
-            ${renderBadge(resource.risk.level, `${resource.risk.level} risk`)}
-            ${renderDecisionBadge(resource.reviewDecision.decision)}
-            <div class="mini">Score ${resource.risk.score} • Blast radius ${resource.risk.blastRadius}</div>
-            <div class="mini">${escapeHtml(resource.changeDriver.classification)} • cost ${escapeHtml(resource.costInsights.estimatedChange)}</div>
-          </td>
-          <td class="${cellHidden("labels")}"><div class="badge-row">${resource.labels.map((label) => renderBadge("neutral", label)).join("") || renderBadge("neutral", "none")}</div></td>
-          <td class="${cellHidden("deps")}">
-            <div>${resource.dependencies.upstream.length} upstream / ${resource.dependencies.downstream.length} downstream</div>
-            <span class="mini">${resource.dependencies.incomplete ? "Incomplete dependency data" : "Derived from plan metadata"}</span>
-          </td>
-        </tr>
-      `;
-
-      if (resource.id !== state.selectedResourceId) {
-        return summaryRow;
-      }
-
-      return `${summaryRow}
-        <tr class="inline-detail-row">
-          <td colspan="${visibleKeys.length}" class="inline-detail-cell">
-            ${renderInlineDetail(resource)}
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
+  const groups = getVisibleGroups(resources);
+  elements.rows.innerHTML = state.filters.groupBy === "none"
+    ? renderResourceRows(resources, visibleKeys)
+    : groups.map((group) => renderGroupSection(group, visibleKeys)).join("");
 
   elements.rows.querySelectorAll("tr[data-resource-id]").forEach((row) => {
     row.addEventListener("click", () => {
+      if (isReviewed(row.dataset.resourceId)) return;
       state.selectedResourceId = state.selectedResourceId === row.dataset.resourceId ? null : row.dataset.resourceId;
       renderRows();
     });
   });
+
+  elements.rows.querySelectorAll("input[data-review-toggle]").forEach((input) => {
+    input.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+
+    input.addEventListener("change", (event) => {
+      const resourceId = event.target.dataset.reviewToggle;
+      if (!resourceId) return;
+      setReviewed(resourceId, event.target.checked);
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("button[data-group-toggle]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleGroupCollapse(button.dataset.groupToggle);
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("button[data-group-decision]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const { groupDecision, groupId } = button.dataset;
+      if (!groupId || !groupDecision) return;
+      state.groupDecisions = applyGroupDecision(state.groupDecisions, groupId, groupDecision);
+      saveReviewState();
+      render();
+    });
+  });
+
+  elements.rows.querySelectorAll("textarea[data-group-note]").forEach((input) => {
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("input", (event) => {
+      const { groupId } = event.target.dataset;
+      if (!groupId) return;
+      const nextValue = event.target.value.trim();
+      if (nextValue) {
+        state.groupNotes[groupId] = nextValue;
+      } else {
+        delete state.groupNotes[groupId];
+      }
+      saveReviewState();
+    });
+  });
+
+  elements.rows.querySelectorAll("input[data-reconcile-field]").forEach((input) => {
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("change", (event) => {
+      const { resourceId, reconcileField } = event.target.dataset;
+      if (!resourceId || !reconcileField) return;
+      const currentSelection = new Set(state.reconcileSelectionsByResourceId[resourceId] || []);
+      const currentResolved = new Set(state.resolvedFieldsByResourceId[resourceId] || []);
+
+      if (event.target.checked) {
+        currentSelection.add(reconcileField);
+      } else {
+        currentSelection.delete(reconcileField);
+        currentResolved.delete(reconcileField);
+      }
+
+      state.reconcileSelectionsByResourceId[resourceId] = Array.from(currentSelection).sort();
+      state.resolvedFieldsByResourceId[resourceId] = Array.from(currentResolved).sort();
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("input[data-resolved-field]").forEach((input) => {
+    input.addEventListener("click", (event) => event.stopPropagation());
+    input.addEventListener("change", (event) => {
+      const { resourceId, resolvedField } = event.target.dataset;
+      if (!resourceId || !resolvedField) return;
+      const currentSelection = new Set(state.reconcileSelectionsByResourceId[resourceId] || []);
+      const currentResolved = new Set(state.resolvedFieldsByResourceId[resourceId] || []);
+
+      if (event.target.checked) {
+        currentSelection.add(resolvedField);
+        currentResolved.add(resolvedField);
+      } else {
+        currentResolved.delete(resolvedField);
+      }
+
+      state.reconcileSelectionsByResourceId[resourceId] = Array.from(currentSelection).sort();
+      state.resolvedFieldsByResourceId[resourceId] = Array.from(currentResolved).sort();
+      renderRows();
+    });
+  });
+
+  elements.rows.querySelectorAll("button[data-copy-reconciliation]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const { resourceId, copyKind } = event.currentTarget.dataset;
+      if (!resourceId || !copyKind) return;
+      const copied = await copyReconciliationText(resourceId, copyKind);
+      if (copied) {
+        elements.exportStatus.textContent = copyKind === "preview"
+          ? "Copied reconciliation preview to the clipboard."
+          : "Copied Terraform suggestion to the clipboard.";
+      }
+    });
+  });
+}
+
+function renderResourceRows(resources, visibleKeys) {
+  return resources.map((resource) => {
+    if (isReviewed(resource.id)) {
+      return `
+        <tr data-resource-id="${resource.id}" class="reviewed-row">
+          <td colspan="${visibleKeys.length}" class="reviewed-cell">
+            <label class="review-toggle" aria-label="Mark ${escapeHtml(resource.address)} as not reviewed">
+              <input type="checkbox" data-review-toggle="${resource.id}" checked />
+              <span class="review-toggle-mark"></span>
+            </label>
+            <div class="reviewed-summary">
+              <code>${escapeHtml(resource.address)}</code>
+              <div class="badge-row">
+                ${renderBadge(resource.action, resource.action)}
+                ${renderDecisionBadge(resource.reviewDecision.decision)}
+                ${renderReviewStateBadge(resource)}
+              </div>
+              <span class="mini review-summary">${escapeHtml(renderReviewSummary(resource))}</span>
+            </div>
+          </td>
+        </tr>
+      `;
+    }
+
+    const summaryRow = `
+      <tr data-resource-id="${resource.id}" class="${resource.id === state.selectedResourceId ? "selected" : ""} risk-${resource.risk.level}">
+        <td class="address-cell ${cellHidden("address")}">
+          <label class="review-toggle" aria-label="Mark ${escapeHtml(resource.address)} as reviewed">
+            <input type="checkbox" data-review-toggle="${resource.id}" ${isReviewed(resource.id) ? "checked" : ""} />
+            <span class="review-toggle-mark"></span>
+          </label>
+          <code>${escapeHtml(resource.address)}</code>
+          <span class="mini">${escapeHtml(resource.resourceType)}</span>
+        </td>
+        <td class="${cellHidden("action")}">${renderBadge(resource.action, resource.action)}</td>
+        <td class="${cellHidden("module")}">${escapeHtml(resource.module)}</td>
+        <td class="${cellHidden("provider")}">${escapeHtml(resource.provider)}</td>
+        <td class="${cellHidden("changes")}">
+          <div>${resource.changedFieldCount} field${resource.changedFieldCount === 1 ? "" : "s"}</div>
+          <span class="mini">${escapeHtml(resource.changedFields.slice(0, 2).join(", ") || "Structural change")}</span>
+          <span class="mini review-summary">${escapeHtml(renderReviewSummary(resource))}</span>
+        </td>
+        <td class="${cellHidden("risk")}">
+          ${renderBadge(resource.risk.level, `${resource.risk.level} risk`)}
+          ${renderDecisionBadge(resource.reviewDecision.decision)}
+          ${renderReviewStateBadge(resource)}
+          <div class="mini">Score ${resource.risk.score} • Blast radius ${resource.risk.blastRadius}</div>
+          <div class="mini">${escapeHtml(resource.changeDriver.classification)} • cost ${escapeHtml(resource.costInsights.estimatedChange)}</div>
+        </td>
+        <td class="${cellHidden("labels")}"><div class="badge-row">${resource.labels.map((label) => renderBadge("neutral", label)).join("") || renderBadge("neutral", "none")}</div></td>
+        <td class="${cellHidden("deps")}">
+          <div>${resource.dependencies.upstream.length} upstream / ${resource.dependencies.downstream.length} downstream</div>
+          <span class="mini">${resource.dependencies.incomplete ? "Incomplete dependency data" : "Derived from plan metadata"}</span>
+        </td>
+      </tr>
+    `;
+
+    if (resource.id !== state.selectedResourceId) return summaryRow;
+
+    return `${summaryRow}
+      <tr class="inline-detail-row">
+        <td colspan="${visibleKeys.length}" class="inline-detail-cell">
+          ${renderInlineDetail(resource)}
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderGroupSection(group, visibleKeys) {
+  const decision = state.groupDecisions[group.id];
+  const collapsed = state.collapsedGroupIds.has(group.id);
+  const riskSummary = [
+    `${group.summary.risk.high} high`,
+    `${group.summary.risk.medium} medium`,
+    `${group.summary.risk.low} low`,
+  ].join(" \u00b7 ");
+  const actionSummary = Object.entries(group.summary.actions)
+    .filter(([, count]) => count > 0)
+    .map(([action, count]) => `${count} ${action}`)
+    .join(" \u00b7 ");
+
+  return `
+    <tr class="group-row ${decision ? `group-${decision}` : ""}" data-group-row="${escapeHtml(group.id)}">
+      <td colspan="${visibleKeys.length}" class="group-cell">
+        <div class="group-head">
+          <div class="group-meta">
+            <button type="button" class="group-toggle" data-group-toggle="${escapeHtml(group.id)}" aria-expanded="${collapsed ? "false" : "true"}">
+              ${collapsed ? "\u25b8" : "\u25be"}
+            </button>
+            <div>
+              <strong>${escapeHtml(group.label)}</strong>
+              <div class="mini">${group.summary.resourceCount} resource${group.summary.resourceCount === 1 ? "" : "s"} \u00b7 ${escapeHtml(riskSummary)} \u00b7 ${escapeHtml(actionSummary || "0 changes")}</div>
+            </div>
+          </div>
+          <div class="badge-row">
+            ${decision === "approved" ? renderBadge("low", "approved") : ""}
+            ${decision === "skipped" ? renderBadge("warn", "skipped") : ""}
+            ${state.reviewMode ? `
+              <button type="button" class="secondary group-action ${decision === "approved" ? "is-active" : ""}" data-group-decision="approved" data-group-id="${escapeHtml(group.id)}">${decision === "approved" ? "Clear Approve" : "Approve"}</button>
+              <button type="button" class="secondary group-action ${decision === "skipped" ? "is-active" : ""}" data-group-decision="skipped" data-group-id="${escapeHtml(group.id)}">${decision === "skipped" ? "Clear Skip" : "Skip"}</button>
+            ` : ""}
+          </div>
+        </div>
+        ${state.reviewMode && decision === "skipped" ? `
+          <div class="group-note-wrap">
+            <label class="textarea-wrap group-note-field">
+              <span>Skip Note</span>
+              <textarea rows="2" data-group-note="true" data-group-id="${escapeHtml(group.id)}" placeholder="Why is this group skipped?">${escapeHtml(state.groupNotes[group.id] || "")}</textarea>
+            </label>
+          </div>
+        ` : ""}
+      </td>
+    </tr>
+    ${collapsed ? "" : renderResourceRows(group.resources, visibleKeys)}
+  `;
 }
 
 function renderDiagram() {
@@ -511,6 +886,14 @@ function renderDiagram() {
     });
   });
 
+  elements.diagramCanvas.querySelectorAll("[data-diagram-cluster-toggle]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleDiagramCluster(button.dataset.diagramClusterToggle);
+      renderDiagram();
+    });
+  });
+
   renderDiagramInspector(selectedNode, diagramData.edges);
 }
 
@@ -539,15 +922,19 @@ function renderDiagramCallouts(diagramData) {
 function renderCluster(cluster, nodes, impactSet, selectedNodeId) {
   const clusterNodes = nodes.filter((node) => cluster.nodeIds.includes(node.id));
   const clusterHighlighted = clusterNodes.some((node) => impactSet.has(node.id));
+  const collapsed = state.collapsedDiagramClusterIds.has(cluster.id);
 
   return `
-    <section class="diagram-cluster ${clusterHighlighted ? "is-highlighted" : ""}">
+    <section class="diagram-cluster ${clusterHighlighted ? "is-highlighted" : ""} ${collapsed ? "is-collapsed" : ""}">
       <div class="diagram-cluster-head">
         <div class="diagram-cluster-title">
           <strong>${escapeHtml(cluster.label)}</strong>
           <span class="provider-badge ${escapeHtml(cluster.provider)}">${escapeHtml(cluster.provider)}</span>
           <span class="diagram-cluster-meta">${cluster.size} resource${cluster.size === 1 ? "" : "s"} • ${cluster.highRiskCount} high risk • ${cluster.replacementCount} replacements</span>
         </div>
+        <button type="button" class="diagram-cluster-toggle" data-diagram-cluster-toggle="${escapeHtml(cluster.id)}" aria-expanded="${collapsed ? "false" : "true"}">
+          ${collapsed ? "Expand" : "Collapse"}
+        </button>
       </div>
       <div class="diagram-node-list">
         ${clusterNodes.map((node) => `
@@ -615,6 +1002,15 @@ function renderInlineDetail(resource) {
   const after = JSON.stringify(resource.afterExcerpt, null, 2);
   const raw = JSON.stringify(resource.raw, null, 2);
   const advice = state.adviceByResourceId[resource.id];
+  const selectedFields = getSelectedReconcileFields(resource);
+  const resolvedFields = getResolvedFields(resource);
+  const reconciliation = buildReconciliationAdvice(resource, state.sourceFiles, selectedFields);
+  const resolvedCount = selectedFields.filter((field) => resolvedFields.includes(field)).length;
+  const copyBadgeKind = reconciliation.copy.status === "ready"
+    ? "create"
+    : reconciliation.copy.status === "pending"
+      ? "neutral"
+      : "warn";
 
   return `
     <div class="inline-detail-shell">
@@ -647,6 +1043,22 @@ function renderInlineDetail(resource) {
         </section>
 
         <section class="detail-card">
+          <h4>Operational Context</h4>
+          <dl class="kv">
+            <dt>Owner</dt>
+            <dd>${escapeHtml(resource.operationalContext.owner || "Unknown")}</dd>
+            <dt>Team</dt>
+            <dd>${escapeHtml(resource.operationalContext.team || "Unknown")}</dd>
+            <dt>Runbook</dt>
+            <dd>${resource.operationalContext.runbook ? `<a class="doc-link" href="${escapeHtml(resource.operationalContext.runbook)}" target="_blank" rel="noreferrer">Open Runbook</a>` : "Not provided"}</dd>
+            <dt>Rollback</dt>
+            <dd>${escapeHtml(resource.operationalContext.rollbackNotes || "Not provided")}</dd>
+            <dt>Impact Tags</dt>
+            <dd><div class="badge-row">${resource.operationalContext.serviceImpactTags.map((tag) => renderBadge("neutral", tag)).join("") || renderBadge("neutral", "none")}</div></dd>
+          </dl>
+        </section>
+
+        <section class="detail-card">
           <h4>Risk Analysis</h4>
           <ul class="field-list">
             ${resource.risk.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("") || "<li>No elevated risk signals detected.</li>"}
@@ -665,7 +1077,7 @@ function renderInlineDetail(resource) {
         <section class="detail-card">
           <h4>Policy Checks</h4>
           <ul class="field-list">
-            ${resource.policyChecks.map((check) => `<li>${renderBadge(check.severity === "info" ? "neutral" : check.severity === "high" ? "high" : "warn", check.severity)} ${escapeHtml(check.message)}</li>`).join("")}
+            ${resource.policyChecks.map((check) => `<li>${renderBadge(check.severity === "info" ? "neutral" : check.severity === "high" ? "high" : "warn", check.severity)} ${check.source ? renderBadge("neutral", check.source) : ""} ${escapeHtml(check.message)}</li>`).join("")}
           </ul>
         </section>
 
@@ -681,6 +1093,60 @@ function renderInlineDetail(resource) {
           <h4>Changed Fields</h4>
           <ul class="field-list">
             ${resource.fieldMetadata.map((field) => `<li><code>${escapeHtml(field.field)}</code> ${field.forcesReplacement ? renderBadge("warn", "forces replacement") : ""} ${field.sensitive ? renderBadge("warn", "sensitive") : ""} ${field.computed ? renderBadge("neutral", "computed") : ""}<div class="mini">${escapeHtml(field.description)}</div></li>`).join("") || "<li>No field diff available.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Drift Reconciliation</h4>
+          <p class="mini">Select fields that should be accepted into Terraform code after an out-of-band UI change.</p>
+          ${resource.reconciliation?.reasons?.length ? `<ul class="field-list">${resource.reconciliation.reasons.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : ""}
+          <div class="badge-row">
+            ${renderBadge("neutral", reconciliation.mode)}
+            ${renderBadge("neutral", `${reconciliation.strategy.target} target`)}
+            ${reconciliation.safeToApply ? renderBadge("create", "safe v1 patch") : renderBadge("warn", "review patch")}
+            ${renderBadge(copyBadgeKind, reconciliation.copy.label)}
+            ${resolvedCount > 0 ? renderBadge("create", `${resolvedCount} resolved`) : renderBadge("neutral", "0 resolved")}
+          </div>
+          <ul class="field-list">
+            ${reconciliation.guidance.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+          </ul>
+          <p class="mini">Checked fields are included in reconciliation. Use the resolved toggle when you have reviewed or handled that field.</p>
+          <div class="reconcile-field-list">
+            ${resource.fieldMetadata.map((field) => `
+              <div class="reconcile-field ${resolvedFields.includes(field.field) ? "is-resolved" : ""}">
+                <label class="reconcile-toggle">
+                  <input
+                    type="checkbox"
+                    data-resource-id="${escapeHtml(resource.id)}"
+                    data-reconcile-field="${escapeHtml(field.field)}"
+                    ${selectedFields.includes(field.field) ? "checked" : ""}
+                    ${!isSelectableReconcileField(field.field) ? "disabled" : ""}
+                  />
+                  <span>Select</span>
+                </label>
+                <div class="reconcile-field-copy">
+                  <span><code>${escapeHtml(field.field)}</code></span>
+                  <span class="mini">${escapeHtml(renderReconcileFieldHint(field.field))}</span>
+                </div>
+                <label class="reconcile-toggle resolve">
+                  <input
+                    type="checkbox"
+                    data-resource-id="${escapeHtml(resource.id)}"
+                    data-resolved-field="${escapeHtml(field.field)}"
+                    ${resolvedFields.includes(field.field) ? "checked" : ""}
+                    ${!selectedFields.includes(field.field) ? "disabled" : ""}
+                  />
+                  <span>Resolved</span>
+                </label>
+              </div>
+            `).join("") || `<p class="mini">No field diff available.</p>`}
+          </div>
+        </section>
+
+        <section class="detail-card">
+          <h4>Nested Drift Details</h4>
+          <ul class="field-list">
+            ${reconciliation.nestedChanges.map((change) => `<li><code>${escapeHtml(change.path)}</code><div class="mini">${escapeHtml(renderValuePreview(change.before))} → ${escapeHtml(renderValuePreview(change.after))}</div></li>`).join("") || "<li>No expanded nested drift details for the current selection.</li>"}
           </ul>
         </section>
 
@@ -708,6 +1174,22 @@ function renderInlineDetail(resource) {
           <h4>Why It Exists</h4>
           <ul class="field-list">
             ${advice?.whyItExists?.map((item) => `<li>${escapeHtml(item)}</li>`).join("") || "<li>No explanation available.</li>"}
+          </ul>
+        </section>
+
+        <section class="detail-card">
+          <h4>Module Input Trace</h4>
+          <p class="mini">${escapeHtml(advice?.moduleInputTrace?.summary || "Load Terraform source files to trace module input drivers.")}</p>
+          <ul class="field-list">
+            ${advice?.moduleInputTrace?.traces?.map((trace) => `
+              <li>
+                <code>${escapeHtml(trace.inputName)}</code> drove <code>${escapeHtml(trace.resourceField)}</code>
+                ${trace.resolvedValue !== null ? `<span class="mini">current value ${escapeHtml(formatValue(trace.resolvedValue))}</span>` : ""}
+                ${trace.expression ? `<div class="mini">module call: ${escapeHtml(trace.expression)}</div>` : ""}
+                ${trace.moduleCallFile ? `<div class="mini">call site ${escapeHtml(trace.moduleCallFile)}:${trace.moduleCallLine}</div>` : ""}
+                <div class="mini">resource site ${escapeHtml(trace.resourceFile)}:${trace.resourceLine} • ${escapeHtml(trace.confidence)} confidence</div>
+              </li>
+            `).join("") || "<li>No module-input trace available for this resource.</li>"}
           </ul>
         </section>
 
@@ -753,6 +1235,66 @@ function renderInlineDetail(resource) {
           <h4>Draft Patch</h4>
           ${advice?.draftPatch ? `<p class="mini">Suggested file: <code>${escapeHtml(advice.draftPatch.filename)}</code></p><pre class="json-block draft-patch">${escapeHtml(advice.draftPatch.patch)}</pre>` : `<p class="mini">No draft patch yet. Upload Terraform source files to enable source-backed patch suggestions.</p>`}
         </section>
+
+        <section class="detail-card">
+          <h4>Copy-Ready Suggestion</h4>
+          <p class="mini">Use this when Terraform is trying to reverse an out-of-band UI change and you want that live change reflected in code.</p>
+          <div class="badge-row">
+            ${renderBadge(copyBadgeKind, reconciliation.copy.label)}
+            ${renderBadge("neutral", reconciliation.copy.format)}
+            ${renderBadge("neutral", `${reconciliation.destination.confidence} confidence`)}
+          </div>
+          <dl class="kv reconcile-kv">
+            <dt>Target file</dt>
+            <dd>${reconciliation.destination.filename ? `<code>${escapeHtml(reconciliation.destination.filename)}</code>` : "Not located"}</dd>
+            <dt>Target block</dt>
+            <dd>${reconciliation.destination.blockLabel ? `<code>${escapeHtml(reconciliation.destination.blockLabel)}</code>` : "Unknown"}</dd>
+            <dt>Line</dt>
+            <dd>${reconciliation.destination.line || "Unknown"}</dd>
+            <dt>Why this target</dt>
+            <dd>${escapeHtml(reconciliation.copy.reason)}</dd>
+          </dl>
+          ${reconciliation.copy.blockers.length ? `
+            <div class="reconcile-blockers">
+              <strong>Why this is not fully automatic</strong>
+              <ul class="field-list">
+                ${reconciliation.copy.blockers.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}
+              </ul>
+            </div>
+          ` : ""}
+          <div class="copy-actions">
+            <button
+              type="button"
+              class="secondary"
+              data-copy-reconciliation="true"
+              data-resource-id="${escapeHtml(resource.id)}"
+              data-copy-kind="suggestion"
+              ${!reconciliation.copy.text ? "disabled" : ""}
+            >Copy Suggestion</button>
+            <button
+              type="button"
+              class="secondary"
+              data-copy-reconciliation="true"
+              data-resource-id="${escapeHtml(resource.id)}"
+              data-copy-kind="preview"
+              ${!reconciliation.patch.preview ? "disabled" : ""}
+            >Copy Preview</button>
+          </div>
+          <pre class="json-block draft-patch">${escapeHtml(reconciliation.copy.text || reconciliation.patch.snippet || reconciliation.patch.preview)}</pre>
+        </section>
+
+        <section class="detail-card">
+          <h4>Reconciliation Patch Preview</h4>
+          <p class="mini">Context view showing how the selected Terraform block would look after applying the generated attributes.</p>
+          <pre class="json-block draft-patch">${escapeHtml(reconciliation.patch.preview)}</pre>
+        </section>
+
+        <section class="detail-card">
+          <h4>Likely Module Inputs</h4>
+          <ul class="field-list">
+            ${reconciliation.candidateInputs.map((item) => `<li><code>${escapeHtml(item.name)}</code><div class="mini">${escapeHtml(item.reason)}</div></li>`).join("") || "<li>No likely module inputs detected from the uploaded module call.</li>"}
+          </ul>
+        </section>
       </div>
     </div>
     </div>
@@ -782,6 +1324,13 @@ function buildVisibleDiagram(graph, filteredResourceIds, focus) {
   return { nodes, edges, clusters };
 }
 
+function collapseAllDiagramClusters() {
+  const resources = getVisibleResources();
+  const filteredResourceIds = new Set(resources.map((resource) => resource.id));
+  const diagramData = buildVisibleDiagram(state.plan.graph, filteredResourceIds, state.filters.diagramFocus);
+  state.collapsedDiagramClusterIds = new Set(diagramData.clusters.map((cluster) => cluster.id));
+}
+
 function collectImpactNodeIds(edges, selectedNodeId) {
   const impact = new Set([selectedNodeId]);
   for (const edge of edges) {
@@ -797,10 +1346,19 @@ function getVisibleResources() {
   const resources = state.plan?.resources || [];
   const filtered = resources.filter((resource) => {
     if (state.filters.action !== "all" && resource.action !== state.filters.action) return false;
+    if (state.filters.reconcile === "candidate") {
+      if (!resource.reconciliation?.candidate) return false;
+    } else if (state.filters.reconcile !== "all" && resource.changeDriver.classification !== state.filters.reconcile) {
+      return false;
+    }
     if (state.filters.module !== "all" && resource.module !== state.filters.module) return false;
     if (state.filters.provider !== "all" && resource.provider !== state.filters.provider) return false;
     if (state.filters.label !== "all" && !resource.labels.includes(state.filters.label)) return false;
-    if (state.filters.decision !== "all" && resource.reviewDecision.decision !== state.filters.decision) return false;
+    if (state.filters.decision === "skipped") {
+      if (!isSkipped(resource)) return false;
+    } else if (state.filters.decision !== "all" && resource.reviewDecision.decision !== state.filters.decision) {
+      return false;
+    }
     if (state.filters.search) {
       const haystack = [
         resource.address,
@@ -838,6 +1396,40 @@ function visibleColumnKeys() {
   return COLUMN_CONFIG.filter((column) => state.visibleColumns[column.key]).map((column) => column.key);
 }
 
+function toggleDiagramCluster(clusterId) {
+  if (!clusterId) return;
+  if (state.collapsedDiagramClusterIds.has(clusterId)) {
+    state.collapsedDiagramClusterIds.delete(clusterId);
+    return;
+  }
+  state.collapsedDiagramClusterIds.add(clusterId);
+}
+
+function isReviewed(resourceId) {
+  const resource = state.plan?.resources?.find((item) => item.id === resourceId);
+  if (!resource) return false;
+  const effectiveReviewed = getEffectiveReviewedResourceIds(
+    Array.from(state.reviewedResourceAddresses),
+    getAllGroups(),
+    state.groupDecisions
+  );
+  return effectiveReviewed.has(resource.address);
+}
+
+function setReviewed(resourceId, reviewed) {
+  const resource = state.plan?.resources?.find((item) => item.id === resourceId);
+  if (!resource) return;
+  if (reviewed) {
+    state.reviewedResourceAddresses.add(resource.address);
+    if (state.selectedResourceId === resourceId) state.selectedResourceId = null;
+    saveReviewState();
+    return;
+  }
+
+  state.reviewedResourceAddresses.delete(resource.address);
+  saveReviewState();
+}
+
 function columnByKey(key) {
   return COLUMN_CONFIG.find((column) => column.key === key);
 }
@@ -849,9 +1441,18 @@ function cellHidden(key) {
 function setSelectOptions(select, values, currentValue) {
   const uniqueValues = unique(values);
   select.innerHTML = uniqueValues
-    .map((value) => `<option value="${escapeHtml(value)}">${value === "all" ? "All" : escapeHtml(value)}</option>`)
+    .map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(labelForSelectValue(value))}</option>`)
     .join("");
   select.value = uniqueValues.includes(currentValue) ? currentValue : "all";
+}
+
+function labelForSelectValue(value) {
+  if (value === "all") return "All";
+  if (value === "candidate") return "Keep UI changes only";
+  if (value === "none") return "None";
+  if (value === "resourceType") return "Resource Type";
+  if (value === "groupBy") return "Group by";
+  return value;
 }
 
 function unique(values) {
@@ -870,6 +1471,118 @@ function inferRootFolder(files) {
 
 function renderBadge(kind, label) {
   return `<span class="badge ${kind}">${escapeHtml(label)}</span>`;
+}
+
+function renderReviewStateBadge(resource) {
+  if (isSkipped(resource)) return renderBadge("warn", "skipped");
+  if (isReviewed(resource.id)) return renderBadge("low", "reviewed");
+  return renderBadge("neutral", "pending");
+}
+
+function renderReviewSummary(resource) {
+  const selected = getSelectedReconcileFields(resource).length;
+  const resolved = getResolvedFields(resource).length;
+  const reconciliation = buildReconciliationAdvice(resource, state.sourceFiles, getSelectedReconcileFields(resource));
+  return `${selected} selected • ${resolved} resolved • ${reconciliation.copy.label}`;
+}
+
+function getSelectedReconcileFields(resource) {
+  if (!state.reconcileSelectionsByResourceId[resource.id]) {
+    state.reconcileSelectionsByResourceId[resource.id] = resource.fieldMetadata
+      .map((field) => field.field)
+      .filter((field) => isSelectableReconcileField(field))
+      .slice(0, 3);
+  }
+
+  return state.reconcileSelectionsByResourceId[resource.id];
+}
+
+function getResolvedFields(resource) {
+  if (!state.resolvedFieldsByResourceId[resource.id]) {
+    state.resolvedFieldsByResourceId[resource.id] = [];
+  }
+
+  return state.resolvedFieldsByResourceId[resource.id];
+}
+
+function isSelectableReconcileField(field) {
+  return /^[A-Za-z0-9_]+$/.test(field);
+}
+
+function renderReconcileFieldHint(field) {
+  return isSelectableReconcileField(field)
+    ? "Supported by the v1 root-attribute patcher."
+    : "Nested or collection field. Manual review required.";
+}
+
+function renderValuePreview(value) {
+  if (value === undefined) return "(unset)";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return String(value);
+  return JSON.stringify(value);
+}
+
+async function copyReconciliationText(resourceId, copyKind) {
+  const resource = state.plan?.resources?.find((item) => item.id === resourceId);
+  if (!resource) return false;
+  const selectedFields = getSelectedReconcileFields(resource);
+  const reconciliation = buildReconciliationAdvice(resource, state.sourceFiles, selectedFields);
+  const text = copyKind === "preview"
+    ? reconciliation.patch.preview
+    : reconciliation.copy.text || reconciliation.patch.snippet || "";
+
+  if (!text) return false;
+
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (error) {
+    // Fallback below when clipboard access is denied.
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "absolute";
+  textarea.style.left = "-9999px";
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand("copy");
+  document.body.removeChild(textarea);
+  return copied;
+}
+
+function getVisibleGroups(resources = getVisibleResources()) {
+  if (state.filters.groupBy === "none") return [];
+  return groupResources(resources, state.filters.groupBy);
+}
+
+function isSkipped(resource) {
+  const groups = getAllGroups();
+  const group = groups.find((item) => item.resources.some((candidate) => candidate.id === resource.id));
+  if (!group) return false;
+  return state.groupDecisions[group.id] === "skipped" && !state.reviewedResourceAddresses.has(resource.address);
+}
+
+function toggleGroupCollapse(groupId) {
+  if (!groupId) return;
+  if (state.collapsedGroupIds.has(groupId)) {
+    state.collapsedGroupIds.delete(groupId);
+    return;
+  }
+  state.collapsedGroupIds.add(groupId);
+}
+
+function focusNextUnreviewedGroup() {
+  const groups = getVisibleGroups();
+  const next = groups.find((group) => !state.groupDecisions[group.id]);
+  if (!next) return;
+  state.collapsedGroupIds.delete(next.id);
+  renderRows();
+  const node = elements.rows.querySelector(`[data-group-row="${CSS.escape(next.id)}"]`);
+  node?.scrollIntoView({ block: "start", behavior: "smooth" });
 }
 
 function applyTheme() {
@@ -914,6 +1627,13 @@ function buildJsonExport(plan) {
     .sort((left, right) => right.risk.score - left.risk.score || left.address.localeCompare(right.address))
     .slice(0, 10)
     .map(exportResourceReview);
+  const groupedReview = buildGuidedReviewJson(
+    plan,
+    getAllGroups(),
+    state.groupDecisions,
+    state.groupNotes,
+    state.filters.groupBy
+  );
 
   return {
     metadata: plan.metadata,
@@ -924,10 +1644,16 @@ function buildJsonExport(plan) {
       autoApply,
       topRisks,
     },
+    guidedReview: {
+      reviewMode: state.reviewMode,
+      restoredFromStorage: state.restoredReviewState,
+      ...groupedReview,
+    },
   };
 }
 
 function exportResourceReview(resource) {
+  const advice = state.adviceByResourceId[resource.id] || {};
   return {
     address: resource.address,
     action: resource.action,
@@ -940,7 +1666,9 @@ function exportResourceReview(resource) {
     changedFields: resource.changedFields,
     estimatedCostChange: resource.costInsights.estimatedChange,
     changeDriver: resource.changeDriver.classification,
+    moduleInputTrace: advice.moduleInputTrace || null,
     policyChecks: resource.policyChecks,
+    operationalContext: resource.operationalContext,
   };
 }
 
@@ -951,6 +1679,12 @@ function buildMarkdownExport(plan) {
     .slice()
     .sort((left, right) => right.risk.score - left.risk.score || left.address.localeCompare(right.address))
     .slice(0, 10);
+  const traced = plan.resources
+    .map((resource) => ({
+      resource,
+      trace: state.adviceByResourceId[resource.id]?.moduleInputTrace,
+    }))
+    .filter(({ trace }) => trace?.traces?.length > 0);
 
   return [
     "# Terraform plan review summary",
@@ -986,7 +1720,80 @@ function buildMarkdownExport(plan) {
     "",
     ...(manual.length > 0 ? manual.map((resource) => `- ${resource.address}: ${resource.reviewDecision.reason}`) : ["- None"]),
     "",
+    "## Module input traces",
+    "",
+    ...(traced.length > 0
+      ? traced.map(({ resource, trace }) =>
+        `- ${resource.address}: ${trace.traces.map((item) => `${item.inputName} -> ${item.resourceField}`).join(", ")}`
+      )
+      : ["- None"]),
+    "",
   ].join("\n");
+}
+
+function restoreReviewState(plan) {
+  const key = buildReviewStorageKey(plan);
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const snapshot = JSON.parse(raw);
+    if (!reviewSnapshotMatchesPlan(snapshot, plan)) return;
+    state.reviewedResourceAddresses = new Set(snapshot.reviewedResourceAddresses || []);
+    state.groupDecisions = snapshot.groupDecisions || {};
+    state.groupNotes = snapshot.groupNotes || {};
+    state.restoredReviewState = true;
+  } catch {
+    state.reviewedResourceAddresses = new Set();
+    state.groupDecisions = {};
+    state.groupNotes = {};
+    state.restoredReviewState = false;
+  }
+}
+
+function saveReviewState() {
+  if (!state.plan) return;
+  const key = buildReviewStorageKey(state.plan);
+  const snapshot = createReviewSnapshot(
+    state.plan,
+    Array.from(state.reviewedResourceAddresses),
+    state.groupDecisions,
+    state.groupNotes
+  );
+  try {
+    localStorage.setItem(key, JSON.stringify(snapshot));
+  } catch {
+    // Review persistence is optional; ignore storage failures.
+  }
+}
+
+function getAllGroups() {
+  if (!state.plan || state.filters.groupBy === "none") return [];
+  return groupResources(state.plan.resources, state.filters.groupBy);
+}
+
+async function copyText(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to manual copy fallback.
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.inset = "20px";
+  textarea.style.width = "min(720px, calc(100vw - 40px))";
+  textarea.style.height = "320px";
+  textarea.style.zIndex = "999";
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+  return false;
 }
 
 function baseExportFilename() {
@@ -1024,4 +1831,9 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function formatValue(value) {
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
 }

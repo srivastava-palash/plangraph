@@ -3,30 +3,23 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>viewtfplan</title>
+    <title>viewlense</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="shell">
       <header class="hero">
         <div>
+          <div class="hero-topline">
+            <button id="theme-toggle" class="secondary theme-toggle" type="button" aria-pressed="false">Dark Mode</button>
+          </div>
           <p class="eyebrow">Terraform Plan Review</p>
           <h1>Review large plans without reading walls of text.</h1>
           <p class="lede">
             Load <code>terraform show -json plan.out</code> output, filter the blast radius,
             and inspect dependencies before apply.
           </p>
-        </div>
-        <div class="hero-card">
-          <div class="hero-card-top">
-            <p>v1 focus</p>
-            <button id="theme-toggle" class="secondary theme-toggle" type="button" aria-pressed="false">Dark Mode</button>
-          </div>
-          <ul>
-            <li>Readable change review</li>
-            <li>Deterministic labels</li>
-            <li>Per-resource impact context</li>
-          </ul>
         </div>
       </header>
 
@@ -50,6 +43,10 @@
               <input id="schema-input" type="file" accept=".json,application/json" />
             </label>
             <label class="file-input">
+              <span>Upload policy config</span>
+              <input id="policy-input" type="file" accept=".json,.yaml,.yml,text/plain,application/json" />
+            </label>
+            <label class="file-input">
               <span>Upload Terraform folder</span>
               <input id="source-input" type="file" accept=".tf,.tfvars,.hcl,text/plain" multiple webkitdirectory directory />
             </label>
@@ -68,12 +65,18 @@
             <button id="parse-json">Parse JSON</button>
             <span id="status" class="status">No plan loaded.</span>
           </div>
+          <p class="restore-note" id="review-restore-note" hidden></p>
+          <div class="reconcile-banner">
+            <strong>Drift Reconciliation</strong>
+            <span>Upload Terraform source files to preview code edits that accept selected UI-made changes into Terraform instead of letting apply overwrite them.</span>
+          </div>
           <p class="mini" id="schema-status">No provider schema loaded. Resource docs and field hints will use built-in fallbacks.</p>
+          <p class="mini" id="policy-status">No policy config loaded. Built-in policy heuristics stay active.</p>
           <p class="mini" id="source-status">No Terraform folder loaded. "Why it exists" and draft patch suggestions stay advisory-only.</p>
           <p class="error" id="error-message" hidden></p>
         </section>
 
-        <section class="panel">
+        <section class="panel summary-panel">
           <div class="section-head">
             <h2>Plan Summary</h2>
             <p id="summary-subtitle">Load a plan to populate review metrics.</p>
@@ -81,10 +84,14 @@
           <div id="summary-cards" class="summary-grid empty-state"></div>
         </section>
 
-        <section class="panel">
+        <section class="panel controls-panel">
           <div class="section-head">
             <h2>Review Controls</h2>
-            <p>Reduce noise by resource, module, provider, action, or derived label.</p>
+            <div class="review-toolbar">
+              <p>Reduce noise by resource, module, provider, action, or derived label.</p>
+              <button id="review-mode-toggle" class="secondary" type="button" aria-pressed="false">Review Mode</button>
+              <button id="export-summary" class="secondary" type="button" hidden>Export Summary</button>
+            </div>
           </div>
           <div class="filters">
             <label>
@@ -103,6 +110,17 @@
               <select id="action-filter"></select>
             </label>
             <label>
+              <span>Reconciliation</span>
+              <select id="reconcile-filter">
+                <option value="candidate">Keep UI changes only</option>
+                <option value="all">All changes</option>
+                <option value="drift-likely">Drift-likely only</option>
+                <option value="review-needed">Review-needed only</option>
+                <option value="config-driven">Config-driven only</option>
+                <option value="unknown">Unknown only</option>
+              </select>
+            </label>
+            <label>
               <span>Module</span>
               <select id="module-filter"></select>
             </label>
@@ -116,7 +134,22 @@
             </label>
             <label>
               <span>Decision</span>
-              <select id="decision-filter"></select>
+              <select id="decision-filter">
+                <option value="all">All</option>
+                <option value="blocked">Blocked</option>
+                <option value="manual-review">Manual review</option>
+                <option value="auto-apply">Auto apply</option>
+                <option value="skipped">Skipped</option>
+              </select>
+            </label>
+            <label>
+              <span>Group By</span>
+              <select id="group-by-filter">
+                <option value="none">None</option>
+                <option value="module">Module</option>
+                <option value="resourceType">Resource Type</option>
+                <option value="provider">Provider</option>
+              </select>
             </label>
             <label>
               <span>Sort</span>
@@ -142,7 +175,7 @@
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel export-panel">
           <div class="section-head">
             <h2>Review Export</h2>
             <p>Generate a compact artifact for pull requests, approvals, and pipeline archives.</p>
@@ -152,12 +185,22 @@
             <button id="export-json" class="secondary">Export Review JSON</button>
             <span id="export-status" class="status">Load a plan to enable export.</span>
           </div>
+          <div id="export-preview" class="export-preview empty-state">Load a plan to preview what the export will include.</div>
         </section>
 
         <section class="panel table-panel">
           <div class="section-head">
             <h2>Resource Changes</h2>
             <div class="table-controls">
+              <div id="review-progress" class="review-progress" hidden>
+                <div class="review-progress-top">
+                  <strong id="review-progress-text">0 / 0 groups reviewed</strong>
+                  <button id="next-unreviewed" class="secondary" type="button">Next Unreviewed</button>
+                </div>
+                <div class="review-progress-track">
+                  <div id="review-progress-bar" class="review-progress-bar"></div>
+                </div>
+              </div>
               <details class="column-picker">
                 <summary>Visible Columns</summary>
                 <div id="column-toggle-list" class="column-toggle-list"></div>
@@ -201,7 +244,11 @@
         <section class="panel diagram-panel" hidden>
           <div class="section-head">
             <h2>Dependency Diagram</h2>
-            <p id="diagram-subtitle">Load a plan to visualize dependencies and blast radius.</p>
+            <div class="table-controls">
+              <button id="diagram-collapse-all" class="secondary" type="button">Collapse All</button>
+              <button id="diagram-expand-all" class="secondary" type="button">Expand All</button>
+              <p id="diagram-subtitle">Load a plan to visualize dependencies and blast radius.</p>
+            </div>
           </div>
           <div class="diagram-layout">
             <div class="diagram-canvas-wrap">

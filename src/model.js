@@ -6,9 +6,11 @@ export function emptyNormalizedPlan() {
     metadata: {
       filename: null,
       schemaFilename: null,
+      policyFilename: null,
       generatedAt: null,
       terraformVersion: null,
       workspace: null,
+      variableValues: {},
     },
     summary: {
       totalResources: 0,
@@ -20,6 +22,7 @@ export function emptyNormalizedPlan() {
       estimatedCostChanges: 0,
       policyIssues: 0,
       driftLikely: 0,
+      reconcileCandidates: 0,
       decisionCounts: {
         "auto-apply": 0,
         "manual-review": 0,
